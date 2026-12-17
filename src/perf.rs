@@ -126,6 +126,23 @@ pub fn available_cpu_mask() -> u64 {
     imp::available_cpu_mask()
 }
 
+/// Logical CPUs grouped by CCD/die (or L3 cache when the die relation isn't available).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CpuGroup {
+    pub name: String,
+    pub mask: u64,
+}
+
+pub fn cpu_groups() -> Vec<CpuGroup> {
+    imp::cpu_groups()
+}
+
+/// Number of logical CPUs a rounded-down percentage selects (at least one).
+pub fn cpu_count_for_percent(available: usize, pct: usize) -> usize {
+    let available = available.max(1);
+    ((available * pct) / 100).clamp(1, available)
+}
+
 /// Limits this process and every child it spawns to `count` logical CPUs (the first available
 /// ones). `None` or `Some(0)` restores all CPUs. Returns whether Windows accepted the limit.
 pub fn set_cpu_limit(count: Option<usize>) -> bool {
@@ -238,6 +255,84 @@ mod imp {
 
     pub fn available_cpu_mask() -> u64 {
         system_affinity_mask()
+    }
+
+    fn query_relation_masks(
+        relationship: windows_sys::Win32::System::SystemInformation::LOGICAL_PROCESSOR_RELATIONSHIP,
+        mut pick: impl FnMut(&windows_sys::Win32::System::SystemInformation::SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) -> Option<u64>,
+    ) -> Vec<u64> {
+        use windows_sys::Win32::System::SystemInformation::{GetLogicalProcessorInformationEx, SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX};
+        let mut len = 0u32;
+        unsafe { GetLogicalProcessorInformationEx(relationship, std::ptr::null_mut(), &mut len) };
+        if len == 0 {
+            return Vec::new();
+        }
+        let mut buf = vec![0u64; (len as usize).div_ceil(8)];
+        let ok = unsafe { GetLogicalProcessorInformationEx(relationship, buf.as_mut_ptr().cast(), &mut len) };
+        if ok == 0 {
+            return Vec::new();
+        }
+        let bytes = buf.as_ptr() as *const u8;
+        let total = len as usize;
+        let mut out = Vec::new();
+        let mut off = 0usize;
+        while off + size_of::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>() <= total {
+            let info = unsafe { &*(bytes.add(off) as *const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) };
+            let size = info.Size as usize;
+            if size < 8 || off.saturating_add(size) > total {
+                break;
+            }
+            if let Some(mask) = pick(info)
+                && mask != 0
+            {
+                out.push(mask);
+            }
+            off += size;
+        }
+        out
+    }
+
+    fn valid_groups(mut masks: Vec<u64>, available: u64) -> Vec<u64> {
+        for mask in &mut masks {
+            *mask &= available;
+        }
+        masks.retain(|mask| *mask != 0);
+        masks.sort_by_key(|mask| mask.trailing_zeros());
+        masks.dedup();
+        let union = masks.iter().fold(0u64, |acc, mask| acc | mask);
+        if union == available { masks } else { Vec::new() }
+    }
+
+    pub fn cpu_groups() -> Vec<super::CpuGroup> {
+        use windows_sys::Win32::System::SystemInformation::{RelationCache, RelationProcessorDie};
+        let available = system_affinity_mask();
+        // First choice: the processor-die relation (CCD on Ryzen, die on Intel).
+        let dies = query_relation_masks(RelationProcessorDie, |info| {
+            let proc = unsafe { info.Anonymous.Processor };
+            let group = proc.GroupMask[0];
+            if group.Group == 0 { Some(group.Mask as u64) } else { None }
+        });
+        let mut masks = valid_groups(dies, available);
+        if masks.is_empty() {
+            // Older Windows: L3 cache groups approximate CCD/CCX boundaries.
+            let caches = query_relation_masks(RelationCache, |info| {
+                let cache = unsafe { info.Anonymous.Cache };
+                if cache.Level != 3 {
+                    return None;
+                }
+                let group = unsafe { cache.Anonymous.GroupMask };
+                if group.Group == 0 { Some(group.Mask as u64) } else { None }
+            });
+            masks = valid_groups(caches, available);
+        }
+        if masks.is_empty() {
+            masks = vec![available];
+        }
+        masks
+            .into_iter()
+            .enumerate()
+            .map(|(i, mask)| super::CpuGroup { name: format!("CCD {i}"), mask })
+            .collect()
     }
 
     pub fn available_cpus() -> usize {
@@ -510,6 +605,9 @@ mod imp {
         let n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(64);
         if n >= 64 { u64::MAX } else { (1u64 << n) - 1 }
     }
+    pub fn cpu_groups() -> Vec<super::CpuGroup> {
+        vec![super::CpuGroup { name: "CCD 0".into(), mask: available_cpu_mask() }]
+    }
     pub fn available_cpus() -> usize {
         std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)
     }
@@ -553,6 +651,16 @@ mod tests {
         assert_eq!("belownormal".parse::<Priority>().unwrap(), Priority::BelowNormal);
         assert_eq!("idle".parse::<Priority>().unwrap(), Priority::Idle);
         assert!("urgent".parse::<Priority>().is_err());
+        assert_eq!(cpu_count_for_percent(32, 25), 8);
+        assert_eq!(cpu_count_for_percent(12, 25), 3);
+        assert_eq!(cpu_count_for_percent(12, 90), 10);
+        assert_eq!(cpu_count_for_percent(12, 100), 12);
+        assert_eq!(cpu_count_for_percent(6, 25), 1);
+        assert_eq!(available_cpus(), available_cpus().max(1));
+        assert_eq!(available_cpu_mask().count_ones() as usize, available_cpus());
+        let groups = cpu_groups();
+        assert!(!groups.is_empty());
+        assert_eq!(groups.iter().fold(0u64, |a, g| a | g.mask), available_cpu_mask());
         assert_eq!(parse_affinity("0").unwrap(), 1);
         assert_eq!(parse_affinity("0,2-3").unwrap(), 0b1101);
         assert_eq!(parse_affinity(" 4 - 5 ").unwrap(), 0b11 << 4);

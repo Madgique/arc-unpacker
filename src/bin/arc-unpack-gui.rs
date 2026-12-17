@@ -659,6 +659,8 @@ struct App {
     /// Logical CPUs available on this PC and the selected subset (bit i = CPU i).
     available_cpu_mask: u64,
     cpu_mask: u64,
+    /// CCD/die (or L3 cache) groups shown one per line in the CPU selector.
+    cpu_groups: Vec<arc_unpack::perf::CpuGroup>,
     /// Windows priority for arc-unpack and all its children (None = default tuned policy).
     priority: Option<Priority>,
     skip_check: bool,
@@ -730,6 +732,7 @@ impl App {
             max_archives: 0,
             available_cpu_mask: arc_unpack::perf::available_cpu_mask(),
             cpu_mask: arc_unpack::perf::available_cpu_mask(),
+            cpu_groups: arc_unpack::perf::cpu_groups(),
             priority: None,
             skip_check: false,
             only_archives: String::new(),
@@ -888,9 +891,13 @@ impl App {
         arc_unpack::perf::set_priority(self.priority);
         let selected = if self.cpu_mask == 0 { self.available_cpu_mask } else { self.cpu_mask & self.available_cpu_mask };
         let cpu_arg = if selected == self.available_cpu_mask { None } else { Some(selected) };
-        if !arc_unpack::perf::set_cpu_affinity(cpu_arg) {
-            eprintln!("arc-unpack: Windows rejected the CPU selection {selected:#x}");
-        }
+        let cpu_note = if arc_unpack::perf::set_cpu_affinity(cpu_arg) {
+            (selected != self.available_cpu_mask).then(|| {
+                (Level::Info, format!("CPU selection: {}/{} logical CPUs", selected.count_ones(), self.available_cpu_mask.count_ones()))
+            })
+        } else {
+            Some((Level::Warn, format!("Windows rejected the CPU selection {selected:#x}; using all CPUs")))
+        };
         let opts = InstallOptions {
             repack_dir: PathBuf::from(self.repack.trim()),
             target_dir: PathBuf::from(self.target.trim()),
@@ -902,7 +909,7 @@ impl App {
             writers: 8,
             max_archives: self.max_archives,
             priority: self.priority,
-            cpu_affinity: None,
+            cpu_affinity: cpu_arg,
             overwrite: true,
             stall_timeout: 600,
             tune: true,
@@ -930,6 +937,9 @@ impl App {
             done_ctx.request_repaint();
         });
         self.progress = Progress::default();
+        if let Some(note) = cpu_note {
+            self.progress.log.push(note);
+        }
         self.outcome = None;
         self.failed_tasks.clear();
         self.shortcut_result = None;
@@ -2267,7 +2277,7 @@ impl App {
             out
         };
         let preset = |pct: usize| -> u64 {
-            let n = ((avail_count * pct + 50) / 100).clamp(1, avail_count);
+            let n = arc_unpack::perf::cpu_count_for_percent(avail_count, pct);
             first_n(n)
         };
         ui.horizontal(|ui| {
@@ -2297,39 +2307,50 @@ impl App {
             let w = 150.0;
             let selected = (self.cpu_mask & avail_mask).count_ones();
             let g = one_line(ui, cd(format!("{} OF {} CPUS", selected, avail_count), 16.0).color(INK_DIM), ui.available_width());
-            let (rect, _) = ui.allocate_exact_size(vec2(w, 28.0), egui::Sense::hover());
+            let (rect, _) = ui.allocate_exact_size(vec2(w, 26.0), egui::Sense::hover());
             ui.painter().galley(pos2(rect.left(), rect.center().y - g.size().y / 2.0), g, INK_DIM);
-            ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
-            ui.horizontal_wrapped(|ui| {
-                for bit in 0..64u32 {
-                    let one = 1u64 << bit;
-                    if avail_mask & one == 0 {
-                        continue;
-                    }
-                    let on = self.cpu_mask & one != 0;
-                    let resp = ui
-                        .scope(|ui| {
-                            ui.spacing_mut().button_padding = vec2(5.0, 2.0);
-                            ui.add(
-                                egui::Button::new(cd(format!("{bit}"), 14.0).color(if on { ON_GREEN } else { INK }))
-                                    .min_size(vec2(26.0, 22.0))
+        });
+        let groups = self.cpu_groups.clone();
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing = vec2(2.0, 3.0);
+            for group in &groups {
+                let mask = group.mask & avail_mask;
+                if mask == 0 {
+                    continue;
+                }
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(2.0, 2.0);
+                    let g = one_line(ui, cd(&group.name, 13.0).color(INK_DIM), 42.0);
+                    let (rect, _) = ui.allocate_exact_size(vec2(42.0, 22.0), egui::Sense::hover());
+                    ui.painter().galley(pos2(rect.left(), rect.center().y - g.size().y / 2.0), g, INK_DIM);
+                    ui.spacing_mut().button_padding = vec2(3.0, 2.0);
+                    for bit in 0..64u32 {
+                        let one = 1u64 << bit;
+                        if mask & one == 0 {
+                            continue;
+                        }
+                        let on = self.cpu_mask & one != 0;
+                        let resp = ui
+                            .add(
+                                egui::Button::new(cd(format!("{bit}"), 13.0).color(if on { ON_GREEN } else { INK }))
+                                    .min_size(vec2(22.0, 22.0))
                                     .fill(if on { ACCENT } else { SURFACE })
                                     .stroke(egui::Stroke::new(1.0, if on { ACCENT } else { HAIR }))
                                     .corner_radius(3),
                             )
-                        })
-                        .inner;
-                    if resp.on_hover_text(format!("CPU {bit}: click to toggle")).clicked() {
-                        if on && self.cpu_mask.count_ones() <= 1 {
-                            // Keep at least one CPU selected.
-                        } else if on {
-                            self.cpu_mask &= !one;
-                        } else {
-                            self.cpu_mask |= one;
+                            .on_hover_text(format!("CPU {bit}: click to toggle"));
+                        if resp.clicked() {
+                            if on && self.cpu_mask.count_ones() <= 1 {
+                                // Keep at least one CPU selected.
+                            } else if on {
+                                self.cpu_mask &= !one;
+                            } else {
+                                self.cpu_mask |= one;
+                            }
                         }
                     }
-                }
-            });
+                });
+            }
         });
         ui.horizontal(|ui| {
             let w = 150.0;

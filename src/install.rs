@@ -218,8 +218,8 @@ fn run_role(
 /// the uninstaller.
 pub fn install(opts: &InstallOptions, sink: &Sink) -> Result<InstallReport> {
     crate::perf::set_priority(opts.priority);
-    if opts.cpu_affinity.is_some() {
-        crate::perf::set_cpu_affinity(opts.cpu_affinity);
+    if let Some(mask) = opts.cpu_affinity {
+        ensure!(crate::perf::set_cpu_affinity(Some(mask)), "Windows rejected the CPU selection {mask:#x}");
     }
     let target = std::path::absolute(&opts.target_dir).unwrap_or_else(|_| opts.target_dir.clone());
     // What the folder holds already: the uninstaller removes only what the install adds.
