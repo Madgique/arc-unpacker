@@ -122,6 +122,9 @@ pub(super) struct StateTracker {
     known: Arc<HashMap<String, ArchiveInfo>>,
     /// Archives validly completed before this run started; only these are skipped by resume.
     initial_valid: Arc<HashSet<String>>,
+    /// Previously validated records; `finalize` must not clear them just because a resumed
+    /// run skipped their checksum (or didn't resume at all).
+    previously_valid: Arc<HashSet<String>>,
     verified: Arc<Mutex<HashSet<String>>>,
 }
 
@@ -144,23 +147,23 @@ impl StateTracker {
         if state.version == 0 {
             state.version = default_version();
         }
-        let mut initial_valid = HashSet::new();
-        if resume {
-            for (key, rec) in &state.completed {
-                if let Some(info) = known.get(key)
-                    && rec.md5_validated
-                    && info.matches(rec)
-                {
-                    initial_valid.insert(key.clone());
-                }
+        let mut previously_valid = HashSet::new();
+        for (key, rec) in &state.completed {
+            if let Some(info) = known.get(key)
+                && rec.md5_validated
+                && info.matches(rec)
+            {
+                previously_valid.insert(key.clone());
             }
         }
+        let initial_valid = if resume { previously_valid.clone() } else { HashSet::new() };
         StateTracker {
             target,
             target_label,
             state: Arc::new(Mutex::new(state)),
             known: Arc::new(known),
             initial_valid: Arc::new(initial_valid),
+            previously_valid: Arc::new(previously_valid),
             verified: Arc::new(Mutex::new(HashSet::new())),
         }
     }
@@ -221,7 +224,11 @@ impl StateTracker {
         let mut state = self.state.lock().unwrap();
         for (key, rec) in state.completed.iter_mut() {
             let no_list_entry = self.known.get(key).is_some_and(|info| info.md5.is_none());
-            rec.md5_validated = no_list_entry || verified.contains(key);
+            if no_list_entry || verified.contains(key) {
+                rec.md5_validated = true;
+            } else if !self.previously_valid.contains(key) {
+                rec.md5_validated = false;
+            }
         }
         if !state.completed.is_empty() || state_path(&self.target).is_file() {
             state.target = self.target_label.clone();

@@ -1053,11 +1053,15 @@ fn manual_retry_cleans_partial_files_and_succeeds() {
 #[test]
 fn install_state_json_records_completed_archives_for_resume() {
     let env = Env::new();
-    env.write_archive(
+    let archive_path = env.write_archive(
         "fg-01.bin",
         vec![B { method: "storing", files: vec![file("plain.txt", b"from archive\n".to_vec())], encode: |d| d }],
         true,
     );
+    // A source MD5 list entry so the archive must pass verification (and a resumed run must
+    // keep the previously validated record instead of clearing it).
+    let sum = md5::compute(std::fs::read(&archive_path).unwrap());
+    std::fs::write(env.p("fitgirl.md5"), format!("{sum:x} *fg-01.bin\n")).unwrap();
     let target = env.p("game");
     let target_s = target.display().to_string();
     let run_install = |cache: &str, resume: bool| {
@@ -1071,7 +1075,6 @@ fn install_state_json_records_completed_archives_for_resume() {
             cache,
             "--no-script",
             "--no-elevate",
-            "--no-verify",
             "--no-uninstaller",
         ];
         if resume {
@@ -1095,6 +1098,13 @@ fn install_state_json_records_completed_archives_for_resume() {
     assert!(second.status.success(), "{}", text(&second));
     let log = text(&second);
     assert!(log.contains("already completed") && log.contains("skipping"), "{log}");
+    assert_eq!(std::fs::read(target.join("plain.txt")).unwrap(), b"kept from the first run\n");
+    // Re-checking after the resumed run: its record must still be validated so a third
+    // launch skips it too (finalize must not clear it when verification was skipped).
+    let state = arc_unpack::install::state::read(&target).unwrap();
+    assert!(state.completed.get("fg-01.bin").is_some_and(|r| r.md5_validated), "resumed state lost md5_validated");
+    let third = run_install("cache3", true);
+    assert!(third.status.success(), "{}", text(&third));
     assert_eq!(std::fs::read(target.join("plain.txt")).unwrap(), b"kept from the first run\n");
 }
 
