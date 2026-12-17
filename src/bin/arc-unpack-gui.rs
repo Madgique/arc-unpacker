@@ -894,7 +894,13 @@ impl App {
         let cpu_note = if arc_unpack::perf::set_cpu_affinity(cpu_arg) {
             let actual = arc_unpack::perf::process_cpu_mask();
             if actual != selected {
-                Some((Level::Warn, format!("CPU selection not applied (asked {selected:#x}, process is {actual:#x}); another tool may override affinity")))
+                Some((
+                    Level::Warn,
+                    format!(
+                        "CPU selection not applied (asked {selected:#x}, process is {actual:#x}): check for Process Lasso / \
+                         ProcessGovernor or another tool that sets CPU affinity for arc-unpack and disable its rule"
+                    ),
+                ))
             } else {
                 (selected != self.available_cpu_mask).then(|| {
                     (Level::Info, format!("CPU selection: {}/{} logical CPUs", selected.count_ones(), self.available_cpu_mask.count_ones()))

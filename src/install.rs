@@ -183,15 +183,28 @@ struct AffinityWatch {
 }
 
 impl AffinityWatch {
-    fn start(mask: u64) -> AffinityWatch {
+    fn start(mask: u64, sink: Sink) -> AffinityWatch {
         let stop = Arc::new(AtomicBool::new(false));
         let stop2 = stop.clone();
         let handle = std::thread::Builder::new()
             .name("cpu-affinity-watch".into())
             .spawn(move || {
+                let mut warned = false;
                 while !stop2.load(Ordering::Relaxed) {
                     if crate::perf::process_cpu_mask() != mask {
                         let _ = crate::perf::set_cpu_affinity(Some(mask));
+                        if !warned {
+                            warned = true;
+                            events::warn(
+                                &sink,
+                                format!(
+                                    "another program changed arc-unpack's CPU affinity (e.g. Process Lasso / ProcessGovernor): \
+                                     keeping {} CPU(s) selected; check/disable its CPU-affinity rule for arc-unpack if the CPU \
+                                     still uses all cores",
+                                    mask.count_ones()
+                                ),
+                            );
+                        }
                     }
                     std::thread::sleep(std::time::Duration::from_millis(200));
                 }
@@ -256,7 +269,7 @@ pub fn install(opts: &InstallOptions, sink: &Sink) -> Result<InstallReport> {
     let _affinity_watch = match opts.cpu_affinity {
         Some(mask) => {
             ensure!(crate::perf::set_cpu_affinity(Some(mask)), "Windows rejected the CPU selection {mask:#x}");
-            Some(AffinityWatch::start(mask))
+            Some(AffinityWatch::start(mask, sink.clone()))
         }
         None => None,
     };
