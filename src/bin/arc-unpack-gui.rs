@@ -656,6 +656,9 @@ struct App {
     jobs: usize,
     /// Archives extracted/checked at the same time (0 = no extra limit).
     max_archives: usize,
+    /// Logical CPUs available on this PC and the selected subset (bit i = CPU i).
+    available_cpu_mask: u64,
+    cpu_mask: u64,
     /// Windows priority for arc-unpack and all its children (None = default tuned policy).
     priority: Option<Priority>,
     skip_check: bool,
@@ -725,6 +728,8 @@ impl App {
             resume: true,
             jobs: 3,
             max_archives: 0,
+            available_cpu_mask: arc_unpack::perf::available_cpu_mask(),
+            cpu_mask: arc_unpack::perf::available_cpu_mask(),
             priority: None,
             skip_check: false,
             only_archives: String::new(),
@@ -881,6 +886,11 @@ impl App {
             if t.is_empty() { install::default_cache_dir() } else { PathBuf::from(t) }
         };
         arc_unpack::perf::set_priority(self.priority);
+        let selected = if self.cpu_mask == 0 { self.available_cpu_mask } else { self.cpu_mask & self.available_cpu_mask };
+        let cpu_arg = if selected == self.available_cpu_mask { None } else { Some(selected) };
+        if !arc_unpack::perf::set_cpu_affinity(cpu_arg) {
+            eprintln!("arc-unpack: Windows rejected the CPU selection {selected:#x}");
+        }
         let opts = InstallOptions {
             repack_dir: PathBuf::from(self.repack.trim()),
             target_dir: PathBuf::from(self.target.trim()),
@@ -2237,6 +2247,89 @@ impl App {
             ui.label(cd("/", 20.0).color(INK_DIM));
             ui.add(egui::DragValue::new(&mut self.max_archives).range(0..=64).speed(0.1)).on_hover_text(a_tip);
             ui.label(cd("0 = AUTO", 15.0).color(INK_DIM)).on_hover_text(a_tip);
+        });
+        // CPUs: quick presets (25/50/75/90/100%) plus individual logical CPUs toggled by click.
+        let avail_mask = self.available_cpu_mask;
+        let avail_count = avail_mask.count_ones().max(1) as usize;
+        let first_n = |n: usize| -> u64 {
+            let mut out = 0u64;
+            let mut left = n.clamp(1, avail_count);
+            for bit in 0..64u32 {
+                let one = 1u64 << bit;
+                if avail_mask & one != 0 {
+                    out |= one;
+                    left -= 1;
+                    if left == 0 {
+                        break;
+                    }
+                }
+            }
+            out
+        };
+        let preset = |pct: usize| -> u64 {
+            let n = ((avail_count * pct + 50) / 100).clamp(1, avail_count);
+            first_n(n)
+        };
+        ui.horizontal(|ui| {
+            let w = 150.0;
+            ui.allocate_ui(vec2(w, 32.0), |ui| {
+                ui.set_width(w);
+                let g = one_line(ui, cd("CPUs", 18.0).color(INK), w);
+                let (rect, _) = ui.allocate_exact_size(vec2(w, 32.0), egui::Sense::hover());
+                ui.painter().galley(pos2(rect.left(), rect.center().y - g.size().y / 2.0), g, INK);
+            });
+            ui.spacing_mut().item_spacing.x = 4.0;
+            for (pct, label) in [(25, "25%"), (50, "50%"), (75, "75%"), (90, "90%"), (100, "100%")] {
+                let mask = preset(pct);
+                let selected = self.cpu_mask == mask;
+                let resp = ui.add(
+                    egui::Button::new(cd(label, 14.0).color(if selected { ON_GREEN } else { INK }))
+                        .fill(if selected { ACCENT } else { SURFACE })
+                        .stroke(egui::Stroke::new(1.0, if selected { ACCENT } else { HAIR }))
+                        .corner_radius(3),
+                );
+                if resp.on_hover_text(format!("Select {} of {} logical CPUs", mask.count_ones(), avail_count)).clicked() {
+                    self.cpu_mask = mask;
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            let w = 150.0;
+            let selected = (self.cpu_mask & avail_mask).count_ones();
+            let g = one_line(ui, cd(format!("{} OF {} CPUS", selected, avail_count), 16.0).color(INK_DIM), ui.available_width());
+            let (rect, _) = ui.allocate_exact_size(vec2(w, 28.0), egui::Sense::hover());
+            ui.painter().galley(pos2(rect.left(), rect.center().y - g.size().y / 2.0), g, INK_DIM);
+            ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+            ui.horizontal_wrapped(|ui| {
+                for bit in 0..64u32 {
+                    let one = 1u64 << bit;
+                    if avail_mask & one == 0 {
+                        continue;
+                    }
+                    let on = self.cpu_mask & one != 0;
+                    let resp = ui
+                        .scope(|ui| {
+                            ui.spacing_mut().button_padding = vec2(5.0, 2.0);
+                            ui.add(
+                                egui::Button::new(cd(format!("{bit}"), 14.0).color(if on { ON_GREEN } else { INK }))
+                                    .min_size(vec2(26.0, 22.0))
+                                    .fill(if on { ACCENT } else { SURFACE })
+                                    .stroke(egui::Stroke::new(1.0, if on { ACCENT } else { HAIR }))
+                                    .corner_radius(3),
+                            )
+                        })
+                        .inner;
+                    if resp.on_hover_text(format!("CPU {bit}: click to toggle")).clicked() {
+                        if on && self.cpu_mask.count_ones() <= 1 {
+                            // Keep at least one CPU selected.
+                        } else if on {
+                            self.cpu_mask &= !one;
+                        } else {
+                            self.cpu_mask |= one;
+                        }
+                    }
+                }
+            });
         });
         ui.horizontal(|ui| {
             let w = 150.0;

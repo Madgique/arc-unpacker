@@ -116,6 +116,22 @@ pub fn set_cpu_affinity(mask: Option<u64>) -> bool {
     imp::set_process_affinity(mask)
 }
 
+/// Number of logical CPUs arc-unpack can choose from on this PC (in the current processor group).
+pub fn available_cpus() -> usize {
+    imp::available_cpus()
+}
+
+/// Bitmask of the logical CPUs available in this process's processor group (bit `i` = CPU `i`).
+pub fn available_cpu_mask() -> u64 {
+    imp::available_cpu_mask()
+}
+
+/// Limits this process and every child it spawns to `count` logical CPUs (the first available
+/// ones). `None` or `Some(0)` restores all CPUs. Returns whether Windows accepted the limit.
+pub fn set_cpu_limit(count: Option<usize>) -> bool {
+    imp::set_process_cpu_limit(count)
+}
+
 #[cfg(windows)]
 mod imp {
     use std::os::windows::io::AsRawHandle;
@@ -205,17 +221,58 @@ mod imp {
         }
     }
 
-    pub fn set_process_affinity(mask: Option<u64>) -> bool {
+    /// All CPUs available in this process's processor group. `GetProcessAffinityMask` gives the
+    /// system mask separately from our possibly already-restricted process mask.
+    fn system_affinity_mask() -> u64 {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessAffinityMask};
+        let (mut process_mask, mut system_mask) = (0usize, 0usize);
+        if unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut process_mask, &mut system_mask) } != 0 && system_mask != 0 {
+            return system_mask as u64;
+        }
         use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
+        let mut info: SYSTEM_INFO = unsafe { std::mem::zeroed() };
+        unsafe { GetSystemInfo(&mut info) };
+        let n = info.dwNumberOfProcessors.max(1) as u32;
+        if n >= 64 { u64::MAX } else { (1u64 << n) - 1 }
+    }
+
+    pub fn available_cpu_mask() -> u64 {
+        system_affinity_mask()
+    }
+
+    pub fn available_cpus() -> usize {
+        system_affinity_mask().count_ones().max(1) as usize
+    }
+
+    pub fn set_process_affinity(mask: Option<u64>) -> bool {
         use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessAffinityMask};
         let mask = match mask {
             Some(m) if m != 0 => m,
             Some(_) => return false,
-            None => {
-                let mut info: SYSTEM_INFO = unsafe { std::mem::zeroed() };
-                unsafe { GetSystemInfo(&mut info) };
-                let n = info.dwNumberOfProcessors.max(1) as u32;
-                if n >= 64 { u64::MAX } else { (1u64 << n) - 1 }
+            None => system_affinity_mask(),
+        };
+        unsafe { SetProcessAffinityMask(GetCurrentProcess(), mask as usize) != 0 }
+    }
+
+    pub fn set_process_cpu_limit(count: Option<usize>) -> bool {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessAffinityMask};
+        let system = system_affinity_mask();
+        let mask = match count {
+            None | Some(0) => system,
+            Some(n) => {
+                let mut mask = 0u64;
+                let mut left = n;
+                for bit in 0..64u32 {
+                    let one = 1u64 << bit;
+                    if system & one != 0 {
+                        mask |= one;
+                        left -= 1;
+                        if left == 0 {
+                            break;
+                        }
+                    }
+                }
+                if mask == 0 { system } else { mask }
             }
         };
         unsafe { SetProcessAffinityMask(GetCurrentProcess(), mask as usize) != 0 }
@@ -447,6 +504,16 @@ mod imp {
         0
     }
     pub fn set_process_affinity(_: Option<u64>) -> bool {
+        false
+    }
+    pub fn available_cpu_mask() -> u64 {
+        let n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(64);
+        if n >= 64 { u64::MAX } else { (1u64 << n) - 1 }
+    }
+    pub fn available_cpus() -> usize {
+        std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)
+    }
+    pub fn set_process_cpu_limit(_: Option<usize>) -> bool {
         false
     }
     pub fn tune_self() {}

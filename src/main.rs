@@ -140,6 +140,9 @@ struct RunArgs {
     /// Restrict arc-unpack and its children to these logical CPUs (for example 0,2-3).
     #[arg(long, alias = "affinity", value_name = "LIST")]
     cpu_affinity: Option<String>,
+    /// Limit arc-unpack and its children to this many logical CPUs (0 = all).
+    #[arg(long, alias = "cpu-count", alias = "max-cpus", value_name = "N")]
+    cpus: Option<usize>,
     /// Benchmarking: save every codec's input in this folder, for `replay`.
     #[arg(long, hide = true, value_name = "FOLDER")]
     tee_dir: Option<PathBuf>,
@@ -427,6 +430,9 @@ struct InstallArgs {
     /// Restrict arc-unpack and its children to these logical CPUs (for example 0,2-3).
     #[arg(long, alias = "affinity", value_name = "LIST")]
     cpu_affinity: Option<String>,
+    /// Limit arc-unpack and its children to this many logical CPUs (0 = all).
+    #[arg(long, alias = "cpu-count", alias = "max-cpus", value_name = "N")]
+    cpus: Option<usize>,
     /// Keep RAM use to about this many GB: the decoders are told to stay within it and one
     /// memory-hungry decoder runs at a time. Slower.
     #[arg(long, value_name = "GB")]
@@ -526,6 +532,9 @@ fn install(a: InstallArgs) -> Result<()> {
         if let Some(spec) = &a.cpu_affinity {
             args.extend(["--cpu-affinity".into(), spec.clone()]);
         }
+        if let Some(n) = a.cpus {
+            args.extend(["--cpus".into(), n.to_string()]);
+        }
         for (flag, on) in
             [("--no-verify", a.no_verify), ("--overwrite", a.overwrite), ("--no-tune", a.no_tune), ("--no-script", a.no_script), ("--runtimes", a.runtimes), ("--no-uninstaller", a.no_uninstaller), ("--shortcuts", a.shortcuts), ("--resume", a.resume)]
         {
@@ -553,6 +562,10 @@ fn install(a: InstallArgs) -> Result<()> {
         arc_unpack::stage::set_tee_dir(abs(d));
     }
     perf::set_priority(a.priority);
+    if let Some(n) = a.cpus {
+        let limit = if n == 0 { None } else { Some(n) };
+        anyhow::ensure!(perf::set_cpu_limit(limit), "Windows rejected the CPU limit {n}");
+    }
     if let Some(mask) = cpu_affinity {
         anyhow::ensure!(perf::set_cpu_affinity(Some(mask)), "Windows rejected the CPU affinity mask {mask:#x}");
     }
@@ -674,6 +687,10 @@ fn go(run: RunArgs, out: Option<PathBuf>, overwrite: bool, writers: usize) -> Re
     let cfg = load_config(run.config.as_ref())?;
     let archives = open_all(&run.archives)?;
     perf::set_priority(run.priority);
+    if let Some(n) = run.cpus {
+        let limit = if n == 0 { None } else { Some(n) };
+        anyhow::ensure!(perf::set_cpu_limit(limit), "Windows rejected the CPU limit {n}");
+    }
     if let Some(mask) = cpu_affinity {
         anyhow::ensure!(perf::set_cpu_affinity(Some(mask)), "Windows rejected the CPU affinity mask {mask:#x}");
     }
