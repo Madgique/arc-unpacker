@@ -669,6 +669,7 @@ fn spawn_child(spec: &ExtSpec, mut cmd: Command, ctx: &Ctx) -> Result<Spawned> {
         }
     })?;
     ctx.pause.after_process_spawn(child.id());
+    crate::perf::restrict_child(&child);
     let job = crate::perf::CpuJob::track(&child);
     if ctx.tune {
         crate::perf::tune_child(&child, spec.performance_cores);
@@ -1180,6 +1181,7 @@ fn precomp_split(spec: ExtSpec, exe: PathBuf, input: Stream, ctx: &Ctx) -> Resul
         apply_child_flags(&mut cmd, tune);
         let child = cmd.spawn().with_context(|| format!("{label}: failed to start {}", exe.display()))?;
         pause.after_process_spawn(child.id());
+        crate::perf::restrict_child(&child);
         let job = crate::perf::CpuJob::track(&child);
         if tune {
             crate::perf::tune_child(&child, false);
@@ -1228,6 +1230,7 @@ fn pref_split(spec: ExtSpec, input: Stream, ctx: &Ctx) -> Result<Stream> {
         apply_child_flags(&mut cmd, tune);
         let child = cmd.spawn().with_context(|| format!("{label}: failed to start {}", exe.display()))?;
         pause.after_process_spawn(child.id());
+        crate::perf::restrict_child(&child);
         let job = crate::perf::CpuJob::track(&child);
         if tune {
             crate::perf::tune_child(&child, false);

@@ -737,6 +737,7 @@ impl ScriptRunner<'_> {
         }
         let mut child = cmd.spawn().with_context(|| format!("start {}", host.display()))?;
         self.opts.pause.after_process_spawn(child.id());
+        crate::perf::restrict_child(&child);
         let mut stdout_pipe = child.stdout.take().unwrap();
         let mut stderr_pipe = child.stderr.take().unwrap();
         let out_thread = std::thread::spawn(move || {
@@ -1439,6 +1440,7 @@ impl ScriptRunner<'_> {
         crate::stage::apply_child_flags(&mut cmd, self.opts.tune);
         let child = cmd.spawn().with_context(|| format!("start {}", program.display()))?;
         self.opts.pause.after_process_spawn(child.id());
+        crate::perf::restrict_child(&child);
         Ok(child)
     }
 

@@ -110,10 +110,33 @@ pub fn parse_affinity(spec: &str) -> Result<u64, String> {
     Ok(mask)
 }
 
+static DESIRED_CPU_MASK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Sets this process's CPU affinity mask (children inherit it), or clears the restriction with
 /// `None`. Returns whether Windows accepted the mask.
 pub fn set_cpu_affinity(mask: Option<u64>) -> bool {
+    DESIRED_CPU_MASK.store(mask.filter(|m| *m != 0).unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
     imp::set_process_affinity(mask)
+}
+
+/// The CPU affinity mask currently applied to this process.
+pub fn process_cpu_mask() -> u64 {
+    imp::process_cpu_mask()
+}
+
+/// The affinity mask requested through `set_cpu_affinity` (0 = no restriction).
+pub fn desired_cpu_mask() -> u64 {
+    DESIRED_CPU_MASK.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Re-applies the current child process's affinity mask. Some external tools can reset a
+/// process's mask; calling this right after each spawn keeps codecs restricted regardless.
+pub fn restrict_child(child: &std::process::Child) -> bool {
+    let mask = desired_cpu_mask();
+    if mask == 0 {
+        return true;
+    }
+    imp::set_child_affinity(child, mask)
 }
 
 /// Number of logical CPUs arc-unpack can choose from on this PC (in the current processor group).
@@ -339,6 +362,16 @@ mod imp {
         system_affinity_mask().count_ones().max(1) as usize
     }
 
+    pub fn process_cpu_mask() -> u64 {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessAffinityMask};
+        let (mut process_mask, mut system_mask) = (0usize, 0usize);
+        if unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut process_mask, &mut system_mask) } != 0 {
+            process_mask as u64
+        } else {
+            system_affinity_mask()
+        }
+    }
+
     pub fn set_process_affinity(mask: Option<u64>) -> bool {
         use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessAffinityMask};
         let mask = match mask {
@@ -347,6 +380,12 @@ mod imp {
             None => system_affinity_mask(),
         };
         unsafe { SetProcessAffinityMask(GetCurrentProcess(), mask as usize) != 0 }
+    }
+
+    pub fn set_child_affinity(child: &std::process::Child, mask: u64) -> bool {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::Threading::SetProcessAffinityMask;
+        unsafe { SetProcessAffinityMask(child.as_raw_handle() as HANDLE, mask as usize) != 0 }
     }
 
     pub fn set_process_cpu_limit(count: Option<usize>) -> bool {
@@ -604,6 +643,12 @@ mod imp {
     pub fn available_cpu_mask() -> u64 {
         let n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(64);
         if n >= 64 { u64::MAX } else { (1u64 << n) - 1 }
+    }
+    pub fn process_cpu_mask() -> u64 {
+        available_cpu_mask()
+    }
+    pub fn set_child_affinity(_: &std::process::Child, _: u64) -> bool {
+        false
     }
     pub fn cpu_groups() -> Vec<super::CpuGroup> {
         vec![super::CpuGroup { name: "CCD 0".into(), mask: available_cpu_mask() }]

@@ -175,6 +175,41 @@ pub fn default_cache_dir() -> PathBuf {
         .join("arc-unpack")
 }
 
+/// Keeps the requested CPU affinity applied for the duration of an install (some external
+/// process managers can reset a process's affinity after it starts).
+struct AffinityWatch {
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl AffinityWatch {
+    fn start(mask: u64) -> AffinityWatch {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop2 = stop.clone();
+        let handle = std::thread::Builder::new()
+            .name("cpu-affinity-watch".into())
+            .spawn(move || {
+                while !stop2.load(Ordering::Relaxed) {
+                    if crate::perf::process_cpu_mask() != mask {
+                        let _ = crate::perf::set_cpu_affinity(Some(mask));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                }
+            })
+            .ok();
+        AffinityWatch { stop, handle }
+    }
+}
+
+impl Drop for AffinityWatch {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
 fn run_role(
     archives: &[&ScannedArchive],
     cfg: &Config,
@@ -218,9 +253,13 @@ fn run_role(
 /// the uninstaller.
 pub fn install(opts: &InstallOptions, sink: &Sink) -> Result<InstallReport> {
     crate::perf::set_priority(opts.priority);
-    if let Some(mask) = opts.cpu_affinity {
-        ensure!(crate::perf::set_cpu_affinity(Some(mask)), "Windows rejected the CPU selection {mask:#x}");
-    }
+    let _affinity_watch = match opts.cpu_affinity {
+        Some(mask) => {
+            ensure!(crate::perf::set_cpu_affinity(Some(mask)), "Windows rejected the CPU selection {mask:#x}");
+            Some(AffinityWatch::start(mask))
+        }
+        None => None,
+    };
     let target = std::path::absolute(&opts.target_dir).unwrap_or_else(|_| opts.target_dir.clone());
     // What the folder holds already: the uninstaller removes only what the install adds.
     let before = (opts.uninstaller && !opts.dry_run).then(|| crate::uninstall::before_install(&target, &opts.cache_dir));

@@ -1496,6 +1496,7 @@ fn run_unarc(archive: &Archive, cfg: &Config, opts: &Options, id: usize, sink: &
     stage::apply_child_flags(&mut cmd, opts.tune);
     let child = cmd.spawn().context("start unarc-host-x86.exe")?;
     opts.pause.after_process_spawn(child.id());
+    crate::perf::restrict_child(&child);
     let job = crate::perf::CpuJob::track(&child);
     if opts.tune {
         crate::perf::tune_child(&child, false);

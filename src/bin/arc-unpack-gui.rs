@@ -892,9 +892,14 @@ impl App {
         let selected = if self.cpu_mask == 0 { self.available_cpu_mask } else { self.cpu_mask & self.available_cpu_mask };
         let cpu_arg = if selected == self.available_cpu_mask { None } else { Some(selected) };
         let cpu_note = if arc_unpack::perf::set_cpu_affinity(cpu_arg) {
-            (selected != self.available_cpu_mask).then(|| {
-                (Level::Info, format!("CPU selection: {}/{} logical CPUs", selected.count_ones(), self.available_cpu_mask.count_ones()))
-            })
+            let actual = arc_unpack::perf::process_cpu_mask();
+            if actual != selected {
+                Some((Level::Warn, format!("CPU selection not applied (asked {selected:#x}, process is {actual:#x}); another tool may override affinity")))
+            } else {
+                (selected != self.available_cpu_mask).then(|| {
+                    (Level::Info, format!("CPU selection: {}/{} logical CPUs", selected.count_ones(), self.available_cpu_mask.count_ones()))
+                })
+            }
         } else {
             Some((Level::Warn, format!("Windows rejected the CPU selection {selected:#x}; using all CPUs")))
         };
