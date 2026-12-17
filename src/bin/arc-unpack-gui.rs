@@ -695,6 +695,11 @@ struct App {
     editing: Option<Field>,
     /// The left column shows the log instead of its table.
     show_log: bool,
+    /// Requested CPU subset for the running install, checked once a second for external
+    /// overrides (Process Lasso etc.), and whether the warning was already logged.
+    checked_cpu_mask: Option<u64>,
+    affinity_warned: bool,
+    next_affinity_check: Instant,
     /// The window was closed during an install: asking whether to stop it.
     confirm_close: bool,
     /// STOP AND CLOSE was pressed: close once the install has stopped.
@@ -758,6 +763,9 @@ impl App {
             auto_install: flags.auto_install,
             editing: None,
             show_log: false,
+            checked_cpu_mask: None,
+            affinity_warned: false,
+            next_affinity_check: Instant::now(),
             confirm_close: false,
             close_when_stopped: false,
         };
@@ -891,9 +899,11 @@ impl App {
         arc_unpack::perf::set_priority(self.priority);
         let selected = if self.cpu_mask == 0 { self.available_cpu_mask } else { self.cpu_mask & self.available_cpu_mask };
         let cpu_arg = if selected == self.available_cpu_mask { None } else { Some(selected) };
+        let mut cpu_warned = cpu_arg.is_none();
         let cpu_note = if arc_unpack::perf::set_cpu_affinity(cpu_arg) {
             let actual = arc_unpack::perf::process_cpu_mask();
             if actual != selected {
+                cpu_warned = true;
                 Some((
                     Level::Warn,
                     format!(
@@ -907,7 +917,14 @@ impl App {
                 })
             }
         } else {
-            Some((Level::Warn, format!("Windows rejected the CPU selection {selected:#x}; using all CPUs")))
+            cpu_warned = true;
+            Some((
+                Level::Warn,
+                format!(
+                    "Windows rejected the CPU selection {selected:#x}; using all CPUs (check for Process Lasso / \
+                     ProcessGovernor or another tool that sets CPU affinity for arc-unpack)"
+                ),
+            ))
         };
         let opts = InstallOptions {
             repack_dir: PathBuf::from(self.repack.trim()),
@@ -954,6 +971,9 @@ impl App {
         self.outcome = None;
         self.failed_tasks.clear();
         self.shortcut_result = None;
+        self.checked_cpu_mask = cpu_arg;
+        self.affinity_warned = cpu_warned;
+        self.next_affinity_check = Instant::now() + Duration::from_secs(1);
         self.running = Some(Running { events: erx, result: rrx, cancel, skip_verify, pause, failures, started: Instant::now() });
     }
 
@@ -1381,6 +1401,22 @@ impl eframe::App for App {
             && ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.command && i.key_pressed(egui::Key::R));
         if retry_key {
             self.start_retry(&ctx, None);
+        }
+        if self.running.is_some()
+            && !self.affinity_warned
+            && let Some(mask) = self.checked_cpu_mask
+            && Instant::now() >= self.next_affinity_check
+        {
+            self.next_affinity_check = Instant::now() + Duration::from_secs(1);
+            if arc_unpack::perf::process_cpu_mask() != mask {
+                self.affinity_warned = true;
+                self.progress.log.push((
+                    Level::Warn,
+                    "another program changed arc-unpack's CPU affinity (e.g. Process Lasso / ProcessGovernor): \
+                     check/disable its CPU-affinity rule for arc-unpack if the CPU uses all cores"
+                        .into(),
+                ));
+            }
         }
         self.pump();
         self.pump_retry();
