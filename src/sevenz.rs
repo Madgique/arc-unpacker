@@ -14,7 +14,7 @@
 use anyhow::{Context, Result, bail};
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 
 /// What one archive gave.
 #[derive(Debug, Default)]
@@ -29,6 +29,11 @@ pub struct Report {
 /// or unreadable, a method it doesn't know, a file it couldn't create). `password` is the script's,
 /// `None` when it gives an empty one (the archive isn't encrypted).
 pub fn extract(archive: &Path, out: &Path, password: Option<&str>, cancel: &AtomicBool) -> Result<Report> {
+    extract_paused(archive, out, password, cancel, &crate::pause::Pause::default())
+}
+
+/// `extract`, waiting while `pause` is paused (between entries and while copying each file).
+pub fn extract_paused(archive: &Path, out: &Path, password: Option<&str>, cancel: &AtomicBool, pause: &crate::pause::Pause) -> Result<Report> {
     if !archive.is_file() {
         bail!("{} is missing", archive.display());
     }
@@ -39,7 +44,7 @@ pub fn extract(archive: &Path, out: &Path, password: Option<&str>, cancel: &Atom
     let mut failure: Option<anyhow::Error> = None;
     let result = reader.for_each_entries_with_decision(|entry, data| {
         use sevenz_rust2::EntryDecision;
-        if cancel.load(Ordering::Relaxed) {
+        if !pause.wait_while_paused_cancelled(cancel) {
             failure = Some(anyhow::anyhow!("cancelled"));
             return Ok(EntryDecision::Stop);
         }
@@ -53,7 +58,7 @@ pub fn extract(archive: &Path, out: &Path, password: Option<&str>, cancel: &Atom
                 return Ok(EntryDecision::Stop);
             }
         };
-        let written = write_file(&path, data);
+        let written = write_file_paused(&path, data, cancel, pause);
         match written {
             Ok(n) => {
                 report.files += 1;
@@ -84,7 +89,7 @@ enum WriteError {
     Other(anyhow::Error),
 }
 
-fn write_file(path: &Path, data: &mut dyn Read) -> std::result::Result<u64, WriteError> {
+fn write_file_paused(path: &Path, data: &mut dyn Read, cancel: &AtomicBool, pause: &crate::pause::Pause) -> std::result::Result<u64, WriteError> {
     let other = |e: std::io::Error, what: &str| WriteError::Other(anyhow::Error::new(e).context(format!("{what} {}", path.display())));
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| other(e, "create folder for"))?;
@@ -92,16 +97,27 @@ fn write_file(path: &Path, data: &mut dyn Read) -> std::result::Result<u64, Writ
     // CREATE_ALWAYS: an existing file is truncated (a read-only one fails, as in ISDone).
     let file = std::fs::File::create(path).map_err(|e| other(e, "create"))?;
     let mut w = BufWriter::with_capacity(1 << 20, file);
-    let n = match std::io::copy(data, &mut w) {
-        Ok(n) => n,
-        Err(e) if is_crc(&e) => {
-            w.flush().map_err(|e| other(e, "write"))?;
-            return Err(WriteError::Crc);
+    let mut buf = vec![0u8; 1 << 20];
+    let mut total = 0u64;
+    loop {
+        if !pause.wait_while_paused_cancelled(cancel) {
+            return Err(WriteError::Other(anyhow::anyhow!("cancelled")));
         }
-        Err(e) => return Err(WriteError::Other(anyhow::anyhow!("unpack {}: {}", path.display(), describe_io(&e)))),
-    };
+        let n = match data.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if is_crc(&e) => {
+                w.flush().map_err(|e| other(e, "write"))?;
+                return Err(WriteError::Crc);
+            }
+            Err(e) => return Err(WriteError::Other(anyhow::anyhow!("unpack {}: {}", path.display(), describe_io(&e)))),
+        };
+        w.write_all(&buf[..n]).map_err(|e| other(e, "write"))?;
+        total += n as u64;
+    }
     w.flush().map_err(|e| other(e, "write"))?;
-    Ok(n)
+    Ok(total)
 }
 
 fn is_crc(e: &std::io::Error) -> bool {

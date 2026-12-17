@@ -125,7 +125,7 @@ mod imp {
     /// our job that hasn't had it yet: above-normal priority and no EcoQoS power throttling.
     pub fn tune_descendants(done: &mut HashSet<u32>) {
         use windows_sys::Win32::System::Threading::{
-            ABOVE_NORMAL_PRIORITY_CLASS, OpenProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            OpenProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
             PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
             PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, ProcessPowerThrottling,
             SetPriorityClass, SetProcessInformation,
@@ -158,7 +158,7 @@ mod imp {
                     windows_sys::Win32::Foundation::CloseHandle(h);
                     continue;
                 }
-                SetPriorityClass(h, ABOVE_NORMAL_PRIORITY_CLASS);
+                SetPriorityClass(h, crate::perf::child_priority_class(true));
                 let state = PROCESS_POWER_THROTTLING_STATE {
                     Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
                     ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
@@ -280,6 +280,126 @@ mod imp {
         let ids = unsafe { std::slice::from_raw_parts(bytes.add(8) as *const usize, n.min(4096)) };
         let me = std::process::id();
         ids.iter().map(|&p| p as u32).filter(|&p| p != me).collect()
+    }
+
+    /// Every child process of this one, directly or through descendants: the job object's
+    /// processes plus a parent-tree walk (the latter also covers a process started before
+    /// `kill_descendants_on_exit`, or when creating the job failed).
+    fn descendant_pids() -> HashSet<u32> {
+        let me = std::process::id();
+        let mut out = job_pids();
+        let parents = parent_map();
+        let mut stack = vec![me];
+        let mut seen = HashSet::from([me]);
+        while let Some(parent) = stack.pop() {
+            for (&pid, &ppid) in &parents {
+                if ppid == parent && seen.insert(pid) {
+                    stack.push(pid);
+                    if pid != me {
+                        out.insert(pid);
+                    }
+                }
+            }
+        }
+        out.remove(&me);
+        out
+    }
+
+    type NtProcessFn = unsafe extern "system" fn(HANDLE) -> i32;
+
+    fn nt_process_fn(name: &std::ffi::CStr) -> Option<NtProcessFn> {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+        let ntdll = unsafe { GetModuleHandleW(wide(std::ffi::OsStr::new("ntdll.dll")).as_ptr()) };
+        if ntdll.is_null() {
+            return None;
+        }
+        let f = unsafe { GetProcAddress(ntdll, name.as_ptr().cast()) }?;
+        Some(unsafe { std::mem::transmute::<unsafe extern "system" fn() -> isize, NtProcessFn>(f) })
+    }
+
+    /// Child processes suspended together for a pause. Handles are kept open until resumed,
+    /// so resuming can't hit a recycled pid; dropping it resumes anything still suspended.
+    pub struct ProcessSuspension {
+        handles: Vec<usize>,
+        pids: HashSet<u32>,
+    }
+
+    impl ProcessSuspension {
+        pub fn new() -> Self {
+            ProcessSuspension { handles: Vec::new(), pids: HashSet::new() }
+        }
+
+        pub fn suspend_descendants(&mut self) {
+            for pid in descendant_pids() {
+                self.suspend_pid(pid);
+            }
+        }
+
+        /// Suspends `pid` (and its own children if it already started any) if it is still
+        /// running. Only the first call for a pid has an effect.
+        pub fn suspend_pid(&mut self, pid: u32) {
+            if pid == std::process::id() || !self.pids.insert(pid) {
+                return;
+            }
+            let mut extra = Vec::new();
+            let parents = parent_map();
+            let mut stack = vec![pid];
+            let mut seen = HashSet::from([pid]);
+            while let Some(parent) = stack.pop() {
+                for (&child, &ppid) in &parents {
+                    if ppid == parent && seen.insert(child) && child != pid {
+                        extra.push(child);
+                        stack.push(child);
+                    }
+                }
+            }
+            self.suspend_one(pid);
+            for child in extra {
+                self.suspend_one(child);
+            }
+        }
+
+        fn suspend_one(&mut self, pid: u32) {
+            use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SUSPEND_RESUME};
+            unsafe {
+                let h = OpenProcess(PROCESS_SUSPEND_RESUME, 0, pid);
+                if h.is_null() {
+                    self.pids.remove(&pid);
+                    return;
+                }
+                let Some(f) = nt_process_fn(c"NtSuspendProcess") else {
+                    windows_sys::Win32::Foundation::CloseHandle(h);
+                    self.pids.remove(&pid);
+                    return;
+                };
+                if f(h) == 0 {
+                    self.handles.push(h as usize);
+                } else {
+                    windows_sys::Win32::Foundation::CloseHandle(h);
+                    self.pids.remove(&pid);
+                }
+            }
+        }
+
+        pub fn resume(&mut self) {
+            let f = nt_process_fn(c"NtResumeProcess");
+            for raw in self.handles.drain(..) {
+                let h = raw as HANDLE;
+                unsafe {
+                    if let Some(f) = f {
+                        f(h);
+                    }
+                    windows_sys::Win32::Foundation::CloseHandle(h);
+                }
+            }
+            self.pids.clear();
+        }
+    }
+
+    impl Drop for ProcessSuspension {
+        fn drop(&mut self) {
+            self.resume();
+        }
     }
 
     fn text_of(h: HWND) -> String {
@@ -779,6 +899,15 @@ mod imp {
     pub fn dismiss_codec_dialogs() -> Vec<String> {
         Vec::new()
     }
+    pub struct ProcessSuspension;
+    impl ProcessSuspension {
+        pub fn new() -> Self {
+            ProcessSuspension
+        }
+        pub fn suspend_descendants(&mut self) {}
+        pub fn suspend_pid(&mut self, _: u32) {}
+        pub fn resume(&mut self) {}
+    }
 }
 
 pub use imp::*;
@@ -920,6 +1049,7 @@ pub struct StallCheck {
     base: u64,
     since: std::time::Instant,
     next: std::time::Instant,
+    pause: crate::pause::Pause,
 }
 
 /// Less I/O than this counts as none: a batch file's waiting loop (cmd re-reading its lines,
@@ -929,9 +1059,14 @@ pub const STALL_BYTES: u64 = 4 << 20;
 impl StallCheck {
     /// `limit_secs` 0: never stalls. Also never without the job (the counts come from it).
     pub fn new(limit_secs: u64) -> StallCheck {
+        StallCheck::with_pause(limit_secs, crate::pause::Pause::default())
+    }
+
+    /// Like `new`, ignoring time spent paused (a paused process isn't hung).
+    pub fn with_pause(limit_secs: u64, pause: crate::pause::Pause) -> StallCheck {
         let now = std::time::Instant::now();
         let limit = (limit_secs > 0 && job_io_bytes().is_some()).then(|| std::time::Duration::from_secs(limit_secs));
-        StallCheck { limit, base: job_io_bytes().unwrap_or(0), since: now, next: now }
+        StallCheck { limit, base: job_io_bytes().unwrap_or(0), since: now, next: now, pause }
     }
 
     /// Call often (it looks once a second): true once nothing moved for the limit.
@@ -947,7 +1082,7 @@ impl StallCheck {
             self.base = io;
             self.since = now;
         }
-        now.duration_since(self.since) > limit
+        !self.pause.is_paused() && self.pause.active_elapsed_since(self.since) > limit
     }
 
     pub fn limit_secs(&self) -> u64 {
@@ -990,6 +1125,47 @@ mod tests {
         eprintln!("{v}: seek penalty {:?}", seek_penalty(&v));
         assert_eq!(seek_penalty(r"\\SERVER\SHARE\"), None);
         assert_eq!(seek_penalty(""), None);
+    }
+
+    #[test]
+    fn stall_check_does_not_count_pause_time() {
+        use std::time::{Duration, Instant};
+        let pause = crate::pause::Pause::local();
+        let start = Instant::now();
+        let mut stall = StallCheck { limit: Some(Duration::from_millis(100)), base: 0, since: start, next: start, pause: pause.clone() };
+        std::thread::sleep(Duration::from_millis(60));
+        pause.set_paused(true);
+        std::thread::sleep(Duration::from_millis(220));
+        stall.next = Instant::now() - Duration::from_millis(1);
+        assert!(!stall.stalled(), "time spent paused was counted as a stall");
+        pause.set_paused(false);
+        std::thread::sleep(Duration::from_millis(60));
+        // Active time is now about 120 ms (> 100 ms) while total wall time is about 340 ms.
+        stall.next = Instant::now() - Duration::from_millis(1);
+        assert!(stall.stalled(), "a real stall after resuming wasn't reported");
+    }
+
+    #[test]
+    fn suspending_and_resuming_a_child_process() {
+        let mut child = std::process::Command::new("cmd.exe")
+            .args(["/C", "ping -n 2 127.0.0.1 >nul"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut suspension = ProcessSuspension::new();
+        suspension.suspend_pid(child.id());
+        std::thread::sleep(std::time::Duration::from_millis(1600));
+        assert!(child.try_wait().unwrap().is_none(), "the suspended process ran to completion");
+        suspension.resume();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if child.try_wait().unwrap().is_some() {
+                break;
+            }
+            assert!(std::time::Instant::now() < until, "the resumed process did not finish");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
     }
 
     #[test]

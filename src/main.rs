@@ -115,7 +115,7 @@ struct RunArgs {
     #[arg(short, long)]
     config: Option<PathBuf>,
     /// Blocks decoded at the same time (each runs its full codec chain; watch your RAM).
-    #[arg(short, long, default_value_t = 2)]
+    #[arg(short, long, default_value_t = 2, alias = "workers", alias = "max-workers", alias = "max-concurrent-workers")]
     jobs: usize,
     /// Folder for codecs that need temp files (default: system temp).
     #[arg(long)]
@@ -133,6 +133,13 @@ struct RunArgs {
     /// Skip blocks whose methods have no decoder instead of refusing to start.
     #[arg(long)]
     skip_missing: bool,
+    /// Run arc-unpack and every child at this Windows priority: normal, below-normal or idle.
+    /// Omit to keep the tuned policy (normal arc-unpack, above-normal codecs).
+    #[arg(long, alias = "process-priority", value_parser = parse_priority, value_name = "CLASS")]
+    priority: Option<perf::Priority>,
+    /// Restrict arc-unpack and its children to these logical CPUs (for example 0,2-3).
+    #[arg(long, alias = "affinity", value_name = "LIST")]
+    cpu_affinity: Option<String>,
     /// Benchmarking: save every codec's input in this folder, for `replay`.
     #[arg(long, hide = true, value_name = "FOLDER")]
     tee_dir: Option<PathBuf>,
@@ -181,7 +188,10 @@ fn real_main() -> Result<()> {
                 println!("{}\n    {}\n    {status}", a.name(), a.unlisted.as_deref().unwrap_or_default());
             }
             for (chain, used_by) in &chains {
-                let missing = cfg.missing(chain);
+                let mut missing = cfg.missing(chain);
+                if missing.is_empty() {
+                    missing = cfg.missing_programs(chain);
+                }
                 let status = match (missing.is_empty(), &unarc) {
                     (true, _) => "ok".to_string(),
                     (false, Some(dll)) => format!(
@@ -210,6 +220,9 @@ fn real_main() -> Result<()> {
                 host_dir: std::env::current_exe()?.parent().map(PathBuf::from).unwrap_or_default(),
                 tune: true,
                 reg: reg.clone(),
+                program_dirs: cfg.program_dirs(),
+                pause: Default::default(),
+                cancel: Default::default(),
                 readahead: true,
             };
             let file = std::fs::File::open(&input).with_context(|| format!("open {}", input.display()))?;
@@ -397,12 +410,23 @@ struct InstallArgs {
     #[arg(long)]
     no_verify: bool,
     /// Jobs running at once (light ones fill in around heavy ones).
-    #[arg(short, long, default_value_t = 3)]
+    #[arg(short, long, default_value_t = 3, alias = "workers", alias = "max-workers", alias = "max-concurrent-workers")]
     jobs: usize,
     /// At most this many memory-heavy jobs at once (beyond the first, only while plenty of RAM
     /// is free).
     #[arg(long, default_value_t = 2)]
     heavy_jobs: usize,
+    /// At most this many archives extracted or checked at the same time (0 = no extra limit
+    /// beyond the memory-heavy slots and free commit).
+    #[arg(long, alias = "concurrent-archives", alias = "max-concurrent-archives", default_value_t = 0)]
+    max_archives: usize,
+    /// Run arc-unpack and every child at this Windows priority: normal, below-normal or idle.
+    /// Omit to keep the tuned policy (normal arc-unpack, above-normal codecs).
+    #[arg(long, alias = "process-priority", value_parser = parse_priority, value_name = "CLASS")]
+    priority: Option<perf::Priority>,
+    /// Restrict arc-unpack and its children to these logical CPUs (for example 0,2-3).
+    #[arg(long, alias = "affinity", value_name = "LIST")]
+    cpu_affinity: Option<String>,
     /// Keep RAM use to about this many GB: the decoders are told to stay within it and one
     /// memory-hungry decoder runs at a time. Slower.
     #[arg(long, value_name = "GB")]
@@ -451,6 +475,10 @@ struct InstallArgs {
     /// archives that already succeeded.
     #[arg(long, value_delimiter = ',')]
     archives: Option<Vec<String>>,
+    /// Skip archives recorded as completed and MD5-validated in the destination's state file
+    /// (`.arc-unpack-state.json`) by an earlier install to the same folder.
+    #[arg(long, alias = "skip-completed", alias = "resume-state")]
+    resume: bool,
     /// Wait for Enter before exiting (used when relaunched in its own elevated window).
     #[arg(long, hide = true)]
     keep_open: bool,
@@ -459,9 +487,17 @@ struct InstallArgs {
     tee_dir: Option<PathBuf>,
 }
 
+fn parse_priority(s: &str) -> Result<perf::Priority, String> {
+    s.parse()
+}
+
 fn install(a: InstallArgs) -> Result<()> {
     let abs = |p: &PathBuf| std::path::absolute(p).unwrap_or_else(|_| p.clone());
     let (repack, target) = (abs(&a.repack), abs(&a.target));
+    let cpu_affinity = match &a.cpu_affinity {
+        Some(spec) => Some(arc_unpack::perf::parse_affinity(spec).map_err(anyhow::Error::msg)?),
+        None => None,
+    };
     if !a.no_elevate && !a.dry_run && !arc_unpack::guard::is_elevated() {
         // The repack's codecs commonly need admin rights (Global\ shared memory), like setup.exe.
         println!("Requesting administrator rights (the repack's codecs need them)...");
@@ -484,8 +520,14 @@ fn install(a: InstallArgs) -> Result<()> {
         if let Some(d) = &a.tee_dir {
             args.extend(["--tee-dir".into(), abs(d).display().to_string()]);
         }
+        if let Some(p) = a.priority {
+            args.extend(["--priority".into(), p.to_string()]);
+        }
+        if let Some(spec) = &a.cpu_affinity {
+            args.extend(["--cpu-affinity".into(), spec.clone()]);
+        }
         for (flag, on) in
-            [("--no-verify", a.no_verify), ("--overwrite", a.overwrite), ("--no-tune", a.no_tune), ("--no-script", a.no_script), ("--runtimes", a.runtimes), ("--no-uninstaller", a.no_uninstaller), ("--shortcuts", a.shortcuts)]
+            [("--no-verify", a.no_verify), ("--overwrite", a.overwrite), ("--no-tune", a.no_tune), ("--no-script", a.no_script), ("--runtimes", a.runtimes), ("--no-uninstaller", a.no_uninstaller), ("--shortcuts", a.shortcuts), ("--resume", a.resume)]
         {
             if on {
                 args.push(flag.into());
@@ -496,6 +538,8 @@ fn install(a: InstallArgs) -> Result<()> {
             a.jobs.to_string(),
             "--heavy-jobs".into(),
             a.heavy_jobs.to_string(),
+            "--max-archives".into(),
+            a.max_archives.to_string(),
             "--writers".into(),
             a.writers.to_string(),
             "--stall-timeout".into(),
@@ -507,6 +551,10 @@ fn install(a: InstallArgs) -> Result<()> {
     }
     if let Some(d) = &a.tee_dir {
         arc_unpack::stage::set_tee_dir(abs(d));
+    }
+    perf::set_priority(a.priority);
+    if let Some(mask) = cpu_affinity {
+        anyhow::ensure!(perf::set_cpu_affinity(Some(mask)), "Windows rejected the CPU affinity mask {mask:#x}");
     }
     if !a.no_tune {
         perf::tune_self();
@@ -520,11 +568,15 @@ fn install(a: InstallArgs) -> Result<()> {
         jobs: a.jobs,
         heavy_jobs: if a.memory_limit.is_some() { 1 } else { a.heavy_jobs },
         writers: a.writers,
+        max_archives: a.max_archives,
+        priority: a.priority,
+        cpu_affinity,
         overwrite: a.overwrite,
         stall_timeout: a.stall_timeout,
         tune: !a.no_tune,
         host_dir: std::env::current_exe()?.parent().map(PathBuf::from).unwrap_or_default(),
         cancel: Default::default(),
+        pause: Default::default(),
         skip_verify: Default::default(),
         dry_run: a.dry_run,
         script: !a.no_script,
@@ -538,6 +590,8 @@ fn install(a: InstallArgs) -> Result<()> {
             let joined = v.join(",");
             arc_unpack::install::parse_archive_names(&joined)
         }),
+        resume: a.resume,
+        failed_tasks: Default::default(),
     };
     let started = Instant::now();
     let (sink, term) = arc_unpack::progress::terminal();
@@ -613,8 +667,16 @@ fn go(run: RunArgs, out: Option<PathBuf>, overwrite: bool, writers: usize) -> Re
     if let Some(d) = &run.tee_dir {
         arc_unpack::stage::set_tee_dir(std::path::absolute(d)?);
     }
+    let cpu_affinity = match &run.cpu_affinity {
+        Some(spec) => Some(arc_unpack::perf::parse_affinity(spec).map_err(anyhow::Error::msg)?),
+        None => None,
+    };
     let cfg = load_config(run.config.as_ref())?;
     let archives = open_all(&run.archives)?;
+    perf::set_priority(run.priority);
+    if let Some(mask) = cpu_affinity {
+        anyhow::ensure!(perf::set_cpu_affinity(Some(mask)), "Windows rejected the CPU affinity mask {mask:#x}");
+    }
     if !run.no_tune {
         perf::tune_self();
     }
@@ -630,12 +692,15 @@ fn go(run: RunArgs, out: Option<PathBuf>, overwrite: bool, writers: usize) -> Re
         temp_dir: run.temp_dir.unwrap_or_else(std::env::temp_dir),
         host_dir,
         cancel: Default::default(),
+        pause: Default::default(),
         heavy_jobs: run.heavy_jobs,
         done_dir: None,
         md5: None,
         md5_prefix: String::new(),
         first_job_started: None,
         publish: None,
+        only_block: None,
+        failed_tasks: None,
     };
     let started = Instant::now();
     let (sink, term) = arc_unpack::progress::terminal();

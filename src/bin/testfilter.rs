@@ -3,6 +3,7 @@
 //!   testfilter <in> <out>      XOR 0x5A, file -> file
 //!   testfilter --fail          consume stdin, then exit with code 3
 //!   testfilter --fail-now      exit with code 3 immediately, without reading anything
+//!   testfilter --fail-once <f> fail once (creating <f>), then XOR like normal
 //!   testfilter --hang          consume stdin, then hang forever
 //!   testfilter --dialog        show a modal error MessageBox (like some real codecs), then exit 4
 //!   testfilter --lockcwd       XOR stdin -> stdout while holding a fixed-name file in the working
@@ -37,6 +38,18 @@ fn main() {
         ["--fail-now"] => {
             eprintln!("testfilter: failing before reading");
             std::process::exit(3);
+        }
+        ["--fail-once", marker] => {
+            let marker = std::path::Path::new(marker);
+            if marker.exists() {
+                let mut buf = read_all();
+                xor(&mut buf);
+                std::io::stdout().lock().write_all(&buf).unwrap();
+            } else {
+                let _ = std::fs::write(marker, b"failed once");
+                eprintln!("testfilter: simulated one-time codec failure");
+                std::process::exit(3);
+            }
         }
         ["--lockcwd"] => {
             let lock = std::path::Path::new("testfilter.lock");

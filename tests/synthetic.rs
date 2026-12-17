@@ -957,12 +957,15 @@ fn cancel_stops_a_running_block() {
         host_dir: Path::new(env!("CARGO_BIN_EXE_arc-unpack")).parent().unwrap().to_path_buf(),
         stall_timeout: 0,
         cancel: cancel.clone(),
+        pause: Default::default(),
         heavy_jobs: 1,
         done_dir: None,
         md5: None,
         md5_prefix: String::new(),
         first_job_started: None,
         publish: None,
+        only_block: None,
+        failed_tasks: None,
     };
     let c2 = cancel.clone();
     std::thread::spawn(move || {
@@ -974,6 +977,125 @@ fn cancel_stops_a_running_block() {
     assert!(s.cancelled);
     assert!(t.elapsed().as_secs() < 10, "took {:?}", t.elapsed());
     assert!(s.problems.iter().any(|p| p.contains("cancelled")), "{:?}", s.problems);
+}
+
+/// A failed extraction task is kept in the error queue with its full context; retrying it
+/// removes partial files of that task first, reruns only it, and succeeds once the codec works.
+#[test]
+fn manual_retry_cleans_partial_files_and_succeeds() {
+    use std::sync::{Arc, Mutex, atomic::AtomicBool};
+    let env = Env::new();
+    let marker = env.p("fail-once.flag").display().to_string().replace('\\', "/");
+    let filter = env!("CARGO_BIN_EXE_testfilter").replace('\\', "/");
+    let cfg = std::fs::read_to_string(env.p("codecs.toml")).unwrap()
+        + &format!("\n[methods.failonce]\ncmd = '\"{filter}\" --fail-once \"{marker}\"'\nheader = false\n");
+    std::fs::write(env.p("codecs.toml"), cfg).unwrap();
+    let data = pseudo_random(50_000, 17);
+    let path = env.write_archive(
+        "retry.arc",
+        vec![B { method: "failonce", files: vec![file("sub/retry.bin", data.clone())], encode: xor }],
+        true,
+    );
+    let cfg = arc_unpack::config::Config::load(&env.p("codecs.toml")).unwrap();
+    let archive = arc_unpack::format::Archive::open(&path).unwrap();
+    let queue = Arc::new(Mutex::new(Vec::<arc_unpack::extract::FailedTask>::new()));
+    let opts = arc_unpack::extract::Options {
+        out_dir: Some(env.p("out")),
+        jobs: 1,
+        writers: 1,
+        overwrite: false,
+        skip_missing: false,
+        tune: false,
+        temp_dir: env.p("temp"),
+        host_dir: env.p("host"),
+        stall_timeout: 0,
+        cancel: Arc::new(AtomicBool::new(false)),
+        pause: Default::default(),
+        heavy_jobs: 0,
+        done_dir: None,
+        md5: None,
+        md5_prefix: String::new(),
+        first_job_started: None,
+        publish: None,
+        only_block: None,
+        failed_tasks: Some(queue.clone()),
+    };
+    std::fs::create_dir_all(env.p("out")).unwrap();
+    let sink = arc_unpack::events::null_sink();
+    let first = arc_unpack::extract::run(vec![archive], &cfg, &opts, &sink).unwrap();
+    assert!(!first.problems.is_empty(), "the one-time codec failure was not reported");
+    let mut task = {
+        let mut q = queue.lock().unwrap();
+        assert_eq!(q.len(), 1, "failed task missing from the error queue");
+        assert_eq!(first.failures.len(), 1, "summary lacks the failed task context");
+        q.remove(0)
+    };
+    assert_eq!(task.archive, path);
+    assert_eq!(task.block, Some(0));
+    assert!(task.label.contains("retry.arc"), "{}", task.label);
+    assert_eq!(task.method, "failonce");
+    assert_eq!(task.attempts, 1);
+    // Simulate a partial file left by the failed worker; the retry must remove it.
+    let out_file = env.p("out").join("sub").join("retry.bin");
+    std::fs::create_dir_all(out_file.parent().unwrap()).unwrap();
+    std::fs::write(&out_file, b"partial garbage").unwrap();
+    let retried = task.retry(&sink).unwrap();
+    assert!(retried.problems.is_empty(), "retry still failed: {:?}", retried.problems);
+    assert!(retried.completed_archives.iter().any(|a| a == "retry.arc"));
+    assert_eq!(task.attempts, 2);
+    assert_eq!(std::fs::read(&out_file).unwrap(), data);
+}
+
+/// Install saves a small JSON state file in the destination listing completed, MD5-validated
+/// `.bin` archives; relaunching with --resume skips the completed archive after validating its
+/// recorded source metadata (a different cache folder proves the JSON, not old block markers,
+/// skipped it).
+#[test]
+fn install_state_json_records_completed_archives_for_resume() {
+    let env = Env::new();
+    env.write_archive(
+        "fg-01.bin",
+        vec![B { method: "storing", files: vec![file("plain.txt", b"from archive\n".to_vec())], encode: |d| d }],
+        true,
+    );
+    let target = env.p("game");
+    let target_s = target.display().to_string();
+    let run_install = |cache: &str, resume: bool| {
+        let mut args = vec![
+            "install",
+            ".",
+            &target_s,
+            "--config",
+            "codecs.toml",
+            "--cache-dir",
+            cache,
+            "--no-script",
+            "--no-elevate",
+            "--no-verify",
+            "--no-uninstaller",
+        ];
+        if resume {
+            args.push("--resume");
+        }
+        env.run(&args)
+    };
+    let first = run_install("cache1", false);
+    assert!(first.status.success(), "{}", text(&first));
+    assert_eq!(std::fs::read(target.join("plain.txt")).unwrap(), b"from archive\n");
+    let state = arc_unpack::install::state::read(&target).expect("state JSON written in the destination");
+    let rec = state.completed.get("fg-01.bin").expect("completed archive listed");
+    assert!(rec.md5_validated, "completed archive should be recorded as validated");
+    let raw = std::fs::read_to_string(target.join(arc_unpack::install::state::STATE_FILE)).unwrap();
+    assert!(raw.contains("fg-01.bin") && raw.contains("md5_validated"), "{raw}");
+
+    // Change the installed file and use a fresh cache: --resume must skip the archive and leave
+    // the file untouched, rather than overwriting it (or failing on the existing file).
+    std::fs::write(target.join("plain.txt"), b"kept from the first run\n").unwrap();
+    let second = run_install("cache2", true);
+    assert!(second.status.success(), "{}", text(&second));
+    let log = text(&second);
+    assert!(log.contains("already completed") && log.contains("skipping"), "{log}");
+    assert_eq!(std::fs::read(target.join("plain.txt")).unwrap(), b"kept from the first run\n");
 }
 
 /// Resume: with a done_dir, finished jobs leave markers and a second run skips them.
@@ -993,12 +1115,15 @@ fn resume_skips_finished_jobs() {
         host_dir: Path::new(env!("CARGO_BIN_EXE_arc-unpack")).parent().unwrap().to_path_buf(),
         stall_timeout: 0,
         cancel: Default::default(),
+        pause: Default::default(),
         heavy_jobs: 1,
         done_dir: Some(env.p("progress")),
         md5: None,
         md5_prefix: String::new(),
         first_job_started: None,
         publish: None,
+        only_block: None,
+        failed_tasks: None,
     };
     let sink = arc_unpack::events::null_sink();
     let s1 = arc_unpack::extract::run(vec![arc_unpack::format::Archive::open(&path).unwrap()], &cfg, &opts(false), &sink).unwrap();
@@ -1094,12 +1219,15 @@ fn resume_skips_finished_blocks_without_data() {
         host_dir: Path::new(env!("CARGO_BIN_EXE_arc-unpack")).parent().unwrap().to_path_buf(),
         stall_timeout: 0,
         cancel: Default::default(),
+        pause: Default::default(),
         heavy_jobs: 1,
         done_dir: Some(env.p("progress")),
         md5: None,
         md5_prefix: String::new(),
         first_job_started: None,
         publish: None,
+        only_block: None,
+        failed_tasks: None,
     };
     let sink = arc_unpack::events::null_sink();
     let s1 = arc_unpack::extract::run(vec![arc_unpack::format::Archive::open(&path).unwrap()], &cfg, &opts, &sink).unwrap();

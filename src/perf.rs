@@ -3,6 +3,118 @@
 //!    decoder on efficiency cores at reduced clocks;
 //!  - optionally restrict a process to the fastest core class (P-cores on hybrid CPUs);
 //!  - read back CPU time per process, so the summary can show which stage is the bottleneck.
+//!  - user-selected process priority (normal, below normal, idle) and CPU affinity, inherited
+//!    by every child process from spawn.
+
+use std::sync::atomic::{AtomicU8, Ordering};
+
+/// Process priority requested by the user for arc-unpack and every child it spawns. `None`
+/// (the default) keeps the tuned codec policy (normal arc-unpack, above-normal codecs when
+/// tuning is on); an explicit class applies uniformly to arc-unpack and all children.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Priority {
+    Normal,
+    BelowNormal,
+    Idle,
+}
+
+impl Priority {
+    pub fn label(self) -> &'static str {
+        match self {
+            Priority::Normal => "normal",
+            Priority::BelowNormal => "below normal",
+            Priority::Idle => "idle",
+        }
+    }
+}
+
+impl std::fmt::Display for Priority {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+impl std::str::FromStr for Priority {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().replace('_', "-").as_str() {
+            "normal" => Ok(Priority::Normal),
+            "below-normal" | "belownormal" | "low" => Ok(Priority::BelowNormal),
+            "idle" => Ok(Priority::Idle),
+            other => Err(format!("unknown priority '{other}' (use normal, below-normal or idle)")),
+        }
+    }
+}
+
+static PRIORITY: AtomicU8 = AtomicU8::new(0);
+
+/// The user-selected priority override, if any.
+pub(crate) fn priority_mode() -> Option<Priority> {
+    match PRIORITY.load(Ordering::Relaxed) {
+        1 => Some(Priority::Normal),
+        2 => Some(Priority::BelowNormal),
+        3 => Some(Priority::Idle),
+        _ => None,
+    }
+}
+
+/// Applies the process priority to this program and remembers it for all later child spawns.
+/// `None` restores the default tuned policy (normal for arc-unpack, above normal for codecs when
+/// tuning is enabled).
+pub fn set_priority(priority: Option<Priority>) {
+    let code = match priority {
+        None => 0,
+        Some(Priority::Normal) => 1,
+        Some(Priority::BelowNormal) => 2,
+        Some(Priority::Idle) => 3,
+    };
+    PRIORITY.store(code, Ordering::Relaxed);
+    imp::set_process_priority(priority);
+}
+
+/// Parses a comma-separated CPU list such as `0,2-3` or `4-7` into a 64-bit affinity mask.
+pub fn parse_affinity(spec: &str) -> Result<u64, String> {
+    let spec = spec.trim();
+    if spec.is_empty() {
+        return Err("empty CPU affinity list".into());
+    }
+    let mut mask = 0u64;
+    for part in spec.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            return Err(format!("invalid CPU affinity list '{spec}'"));
+        }
+        let (a, b) = match part.split_once('-') {
+            Some((a, b)) => (a, Some(b)),
+            None => (part, None),
+        };
+        let a: u32 = a.trim().parse().map_err(|_| format!("invalid CPU affinity '{part}'"))?;
+        let b: u32 = match b {
+            Some(b) => b.trim().parse().map_err(|_| format!("invalid CPU affinity '{part}'"))?,
+            None => a,
+        };
+        if a > b {
+            return Err(format!("invalid CPU range '{part}'"));
+        }
+        for cpu in a..=b {
+            if cpu >= 64 {
+                return Err(format!("CPU {cpu} is out of range (0-63)"));
+            }
+            mask |= 1u64 << cpu;
+        }
+    }
+    if mask == 0 {
+        return Err("empty CPU affinity list".into());
+    }
+    Ok(mask)
+}
+
+/// Sets this process's CPU affinity mask (children inherit it), or clears the restriction with
+/// `None`. Returns whether Windows accepted the mask.
+pub fn set_cpu_affinity(mask: Option<u64>) -> bool {
+    imp::set_process_affinity(mask)
+}
 
 #[cfg(windows)]
 mod imp {
@@ -39,6 +151,76 @@ mod imp {
         unsafe { no_throttle(GetCurrentProcess()) };
     }
 
+    fn class_flag(p: super::Priority) -> u32 {
+        use windows_sys::Win32::System::Threading::{
+            BELOW_NORMAL_PRIORITY_CLASS, IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS,
+        };
+        match p {
+            super::Priority::Normal => NORMAL_PRIORITY_CLASS,
+            super::Priority::BelowNormal => BELOW_NORMAL_PRIORITY_CLASS,
+            super::Priority::Idle => IDLE_PRIORITY_CLASS,
+        }
+    }
+
+    /// Applied once at startup/install start: optionally sets arc-unpack's own priority class.
+    pub fn set_process_priority(priority: Option<super::Priority>) {
+        use windows_sys::Win32::System::Threading::SetPriorityClass;
+        let class = match priority {
+            Some(p) => class_flag(p),
+            None => windows_sys::Win32::System::Threading::NORMAL_PRIORITY_CLASS,
+        };
+        unsafe { SetPriorityClass(GetCurrentProcess(), class) };
+    }
+
+    /// CreateProcess priority flag for a child (`0` = inherit/normal, or the explicit class).
+    pub fn priority_flags(tune: bool) -> u32 {
+        use windows_sys::Win32::System::Threading::{
+            BELOW_NORMAL_PRIORITY_CLASS, IDLE_PRIORITY_CLASS,
+        };
+        match super::priority_mode() {
+            Some(super::Priority::Normal) => 0,
+            Some(super::Priority::BelowNormal) => BELOW_NORMAL_PRIORITY_CLASS,
+            Some(super::Priority::Idle) => IDLE_PRIORITY_CLASS,
+            None => {
+                if tune {
+                    PRIORITY_FLAGS
+                } else {
+                    0
+                }
+            }
+        }
+    }
+
+    /// The class `SetPriorityClass` should give a child/descendant (never 0).
+    pub fn child_priority_class(tune: bool) -> u32 {
+        match super::priority_mode() {
+            Some(p) => class_flag(p),
+            None => {
+                if tune {
+                    PRIORITY_FLAGS
+                } else {
+                    windows_sys::Win32::System::Threading::NORMAL_PRIORITY_CLASS
+                }
+            }
+        }
+    }
+
+    pub fn set_process_affinity(mask: Option<u64>) -> bool {
+        use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessAffinityMask};
+        let mask = match mask {
+            Some(m) if m != 0 => m,
+            Some(_) => return false,
+            None => {
+                let mut info: SYSTEM_INFO = unsafe { std::mem::zeroed() };
+                unsafe { GetSystemInfo(&mut info) };
+                let n = info.dwNumberOfProcessors.max(1) as u32;
+                if n >= 64 { u64::MAX } else { (1u64 << n) - 1 }
+            }
+        };
+        unsafe { SetProcessAffinityMask(GetCurrentProcess(), mask as usize) != 0 }
+    }
+
     /// For a stage arc-unpack runs on a thread of its own in place of a codec process: the base
     /// priority that process's threads had. A codec process is above normal (`PRIORITY_FLAGS`),
     /// base priority 10, as a highest-priority thread of a normal-priority process is. A process
@@ -46,7 +228,7 @@ mod imp {
     pub fn raise_stage_thread() {
         use windows_sys::Win32::System::Threading::{GetCurrentThread, GetPriorityClass, NORMAL_PRIORITY_CLASS, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
         unsafe {
-            if GetPriorityClass(GetCurrentProcess()) == NORMAL_PRIORITY_CLASS {
+            if super::priority_mode().is_none() && GetPriorityClass(GetCurrentProcess()) == NORMAL_PRIORITY_CLASS {
                 SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
             }
         }
@@ -60,14 +242,18 @@ mod imp {
             BELOW_NORMAL_PRIORITY_CLASS, HIGH_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, SetPriorityClass,
         };
         no_throttle(h);
-        let class = match (super::pipeline_mode(), rank) {
-            (super::Pipeline::Flat, _) => PRIORITY_FLAGS,
-            (super::Pipeline::Low, 0) => PRIORITY_FLAGS,
-            (super::Pipeline::Low, 1) => NORMAL_PRIORITY_CLASS,
-            (super::Pipeline::Low, _) => BELOW_NORMAL_PRIORITY_CLASS,
-            (_, 0) => HIGH_PRIORITY_CLASS,
-            (_, 1) => PRIORITY_FLAGS,
-            (_, _) => NORMAL_PRIORITY_CLASS,
+        let class = if super::priority_mode().is_some() {
+            super::child_priority_class(true)
+        } else {
+            match (super::pipeline_mode(), rank) {
+                (super::Pipeline::Flat, _) => PRIORITY_FLAGS,
+                (super::Pipeline::Low, 0) => PRIORITY_FLAGS,
+                (super::Pipeline::Low, 1) => NORMAL_PRIORITY_CLASS,
+                (super::Pipeline::Low, _) => BELOW_NORMAL_PRIORITY_CLASS,
+                (_, 0) => HIGH_PRIORITY_CLASS,
+                (_, 1) => PRIORITY_FLAGS,
+                (_, _) => NORMAL_PRIORITY_CLASS,
+            }
         };
         unsafe { SetPriorityClass(h, class) };
         if super::pipeline_mode() == super::Pipeline::HighP && rank == 0 {
@@ -253,6 +439,16 @@ pub fn stage_rank(pid: u32) -> Option<usize> {
 #[cfg(not(windows))]
 mod imp {
     pub const PRIORITY_FLAGS: u32 = 0;
+    pub fn set_process_priority(_: Option<super::Priority>) {}
+    pub fn priority_flags(_: bool) -> u32 {
+        0
+    }
+    pub fn child_priority_class(_: bool) -> u32 {
+        0
+    }
+    pub fn set_process_affinity(_: Option<u64>) -> bool {
+        false
+    }
     pub fn tune_self() {}
     pub fn raise_stage_thread() {}
     pub fn tune_child(_: &std::process::Child, _: bool) {}
@@ -277,3 +473,25 @@ mod imp {
 }
 
 pub use imp::*;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_priority_names_and_cpu_lists() {
+        assert_eq!("normal".parse::<Priority>().unwrap(), Priority::Normal);
+        assert_eq!("below-normal".parse::<Priority>().unwrap(), Priority::BelowNormal);
+        assert_eq!("below_normal".parse::<Priority>().unwrap(), Priority::BelowNormal);
+        assert_eq!("belownormal".parse::<Priority>().unwrap(), Priority::BelowNormal);
+        assert_eq!("idle".parse::<Priority>().unwrap(), Priority::Idle);
+        assert!("urgent".parse::<Priority>().is_err());
+        assert_eq!(parse_affinity("0").unwrap(), 1);
+        assert_eq!(parse_affinity("0,2-3").unwrap(), 0b1101);
+        assert_eq!(parse_affinity(" 4 - 5 ").unwrap(), 0b11 << 4);
+        assert!(parse_affinity("").is_err());
+        assert!(parse_affinity("3-2").is_err());
+        assert!(parse_affinity("64").is_err());
+        assert!(parse_affinity("a").is_err());
+    }
+}

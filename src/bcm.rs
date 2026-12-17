@@ -196,7 +196,17 @@ impl<'a> Model<'a> {
 /// Decodes a bcm 1.25 stream (all of `input`) into `out`, as `bcm -d` does, with bcm's checks;
 /// the stream's CRC is checked after the last byte went to `out`. The number of bytes decoded.
 pub fn decode(input: &[u8], out: &mut impl Write) -> Result<u64> {
-    decode_with(input, out, segment_step)
+    decode_with(input, out, segment_step, || Ok(()))
+}
+
+/// `decode`, stopping at checkpoints while `pause` is paused and failing when `cancel` is set.
+pub fn decode_paused(input: &[u8], out: &mut impl Write, pause: &crate::pause::Pause, cancel: &std::sync::atomic::AtomicBool) -> Result<u64> {
+    decode_with(input, out, segment_step, || {
+        if !pause.wait_while_paused_cancelled(cancel) {
+            bail!("cancelled");
+        }
+        Ok(())
+    })
 }
 
 /// Segments of about this many bytes (at most `MAX_SEGMENTS`).
@@ -209,7 +219,7 @@ fn segment_step(n: usize) -> usize {
     n / segments + 1
 }
 
-fn decode_with(input: &[u8], out: &mut impl Write, step: impl Fn(usize) -> usize) -> Result<u64> {
+fn decode_with(input: &[u8], out: &mut impl Write, step: impl Fn(usize) -> usize, mut checkpoint: impl FnMut() -> Result<()>) -> Result<u64> {
     ensure!(input.get(..4) == Some(b"BCM!".as_slice()), "bcm: not in BCM format");
     let mut m = Model::new(input, 4);
     m.init();
@@ -217,6 +227,7 @@ fn decode_with(input: &[u8], out: &mut impl Write, step: impl Fn(usize) -> usize
     let mut crc = crc32fast::Hasher::new();
     let mut total = 0u64;
     loop {
+        checkpoint()?;
         let n = m.word() as i32;
         if n <= 0 {
             break;
@@ -242,6 +253,7 @@ fn decode_with(input: &[u8], out: &mut impl Write, step: impl Fn(usize) -> usize
             // A sound stream is never read past its end (the decoder reads what the encoder
             // wrote): one that runs out is cut short or corrupt.
             ensure!(m.pos <= input.len(), "bcm: the stream is cut short or corrupt");
+            checkpoint()?;
         }
         if next.len() < n {
             next.try_reserve_exact(n - next.len()).map_err(|_| anyhow!("bcm: no memory for a block of {n} bytes"))?;
@@ -254,7 +266,7 @@ fn decode_with(input: &[u8], out: &mut impl Write, step: impl Fn(usize) -> usize
         unbwt(&mut buf[..n], &mut next[..n], idx as usize, &start, step(n), &mut |piece: &[u8]| {
             crc.update(piece);
             out.write_all(piece).map_err(anyhow::Error::from)
-        })?;
+        }, &mut checkpoint)?;
         total += n as u64;
     }
     // bcm.exe frees its never-allocated buffer here and crashes.
@@ -293,11 +305,22 @@ fn bucket(start: &[u32; 257], s: u32) -> u8 {
 /// into the table, segment j starts at value j * step (segment 0 at `idx`) and ends at the
 /// first marked value (or 0) it reaches, which it outputs; the segments are walked `LANES` at a
 /// time, each into the free start of `buf`, then written in the order their ends link them.
-fn unbwt(buf: &mut [u8], next: &mut [u32], idx: usize, start: &[u32; 257], step: usize, emit: &mut impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
+fn unbwt(
+    buf: &mut [u8],
+    next: &mut [u32],
+    idx: usize,
+    start: &[u32; 257],
+    step: usize,
+    emit: &mut impl FnMut(&[u8]) -> Result<()>,
+    checkpoint: &mut impl FnMut() -> Result<()>,
+) -> Result<()> {
     let n = buf.len();
     let mut fill = *start;
     let mut mark = step;
     for (i, &b) in buf.iter().enumerate() {
+        if i & ((1 << 20) - 1) == 0 {
+            checkpoint()?;
+        }
         let v = i + usize::from(i >= idx);
         let mut val = v as u32;
         if v >= mark {
@@ -333,6 +356,7 @@ fn unbwt(buf: &mut [u8], next: &mut [u32], idx: usize, start: &[u32; 257], step:
     // a broken one is stopped within n.
     let (mut taken, mut cursor, mut walked) = (0usize, 0usize, 0usize);
     while active > 0 {
+        checkpoint()?;
         for k in 0..LANES {
             let seg = lane_seg[k];
             if seg == usize::MAX {
@@ -369,6 +393,7 @@ fn unbwt(buf: &mut [u8], next: &mut [u32], idx: usize, start: &[u32; 257], step:
     // Segment 0 on, along the links: every segment once, n bytes in all, ending at value 0.
     let (mut s, mut seen, mut bytes) = (0usize, 0usize, 0usize);
     loop {
+        checkpoint()?;
         let l = len[s] as usize;
         ensure!(seen < walked && bytes + l <= n, "bcm: the stream is corrupt (its BWT links don't form one chain)");
         emit(&buf[off[s] as usize..off[s] as usize + l])?;
@@ -481,7 +506,7 @@ mod tests {
             let data = std::fs::read(dir().join(format!("{name}.bcm"))).unwrap();
             for step in [1, 2, 3, 5, 7, 64, 1000, 4097, len / 13 + 1, len + 1, usize::MAX / 4] {
                 let mut out = Vec::new();
-                decode_with(&data, &mut out, |n| step.min(n + 1).max(1)).unwrap_or_else(|e| panic!("{name}, step {step}: {e:#}"));
+                decode_with(&data, &mut out, |n| step.min(n + 1).max(1), || Ok(())).unwrap_or_else(|e| panic!("{name}, step {step}: {e:#}"));
                 assert_eq!(sha256_hex(&out), sha, "{name}, step {step}");
             }
         }

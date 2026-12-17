@@ -23,6 +23,11 @@ pub struct Config {
     pub arc_ini: Option<PathBuf>,
     #[serde(default)]
     pub methods: BTreeMap<String, MethodSpec>,
+    /// Extra folders searched for external decoder programs. `codec_dir` is always searched
+    /// first; `Config::load` adds the config folder and `Config::add_program_dir` adds e.g. the
+    /// repack folder or `{tmp}` once known.
+    #[serde(skip)]
+    pub program_dirs: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -64,6 +69,17 @@ pub struct MethodSpec {
 
 fn yes() -> bool {
     true
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -112,7 +128,46 @@ impl Config {
         };
         // Absolute, because codec processes run with their working directory set to it.
         cfg.codec_dir = Some(std::path::absolute(&dir).with_context(|| format!("codec_dir {}", dir.display()))?);
+        cfg.program_dirs.clear();
+        // Tools usually live beside arc.ini (codec_dir), beside the config itself, or in a
+        // `tmp` folder next to either; install modes add the repack folder afterwards.
+        cfg.add_program_dir(base);
+        cfg.add_program_dir(base.join("tmp"));
+        if let Some(ini) = cfg.arc_ini_path().and_then(|p| p.parent().map(Path::to_path_buf)) {
+            cfg.add_program_dir(ini);
+        }
         Ok(cfg)
+    }
+
+    /// Adds a folder to search for external decoder programs (ignoring duplicates).
+    pub fn add_program_dir(&mut self, dir: impl AsRef<Path>) {
+        let dir = dir.as_ref();
+        if dir.as_os_str().is_empty() {
+            return;
+        }
+        let abs = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
+        if !self.program_dirs.iter().any(|d| same_path(d, &abs)) {
+            self.program_dirs.push(abs);
+        }
+    }
+
+    /// Folders searched for external decoder programs, in order: `codec_dir` first, then the
+    /// configured extras and finally the folder of `arc.ini` when it exists.
+    pub fn program_dirs(&self) -> Vec<PathBuf> {
+        let mut out: Vec<PathBuf> = Vec::new();
+        let mut push = |p: PathBuf| {
+            if !p.as_os_str().is_empty() && !out.iter().any(|d| same_path(d, &p)) {
+                out.push(p);
+            }
+        };
+        push(self.codec_dir());
+        for d in &self.program_dirs {
+            push(d.clone());
+        }
+        if let Some(parent) = self.arc_ini_path().and_then(|p| p.parent().map(Path::to_path_buf)) {
+            push(parent);
+        }
+        out
     }
 
     pub fn unarc_dll(&self) -> Option<PathBuf> {
@@ -162,6 +217,30 @@ impl Config {
                 self.resolve_into(m.clone(), &mut v, 0).err().map(|e| format!("{}: {e:#}", m.full()))
             })
             .collect()
+    }
+
+    /// Lists methods in `chain` whose external decoder program is missing right now, with the
+    /// paths searched. Methods without a decoder at all are left to `missing`.
+    pub fn missing_programs(&self, chain: &str) -> Vec<String> {
+        let dirs = self.program_dirs();
+        let mut out = Vec::new();
+        for m in parse_chain(chain) {
+            let mut stages = Vec::new();
+            if self.resolve_into(m, &mut stages, 0).is_err() {
+                continue;
+            }
+            for s in Self::flatten(&stages) {
+                if let Codec::External(e) = &s.codec
+                    && let Err(err) = crate::programs::resolve_program(&e.argv[0], &dirs)
+                {
+                    let msg = format!("{}: {err}", s.method.full());
+                    if !out.contains(&msg) {
+                        out.push(msg);
+                    }
+                }
+            }
+        }
+        out
     }
 
     fn resolve_into(&self, m: Method, out: &mut Vec<Stage>, depth: usize) -> Result<()> {
@@ -413,6 +492,45 @@ mod tests {
         for chain in ["", "tor:3", "lzma+delta", "4x4:tor:16mb:c3", "4x4:b1mb", "lzma+aes"] {
             assert!(resolve_builtin(chain).is_err(), "{chain}");
         }
+    }
+
+    #[test]
+    fn external_program_is_found_when_it_appears_late_or_in_repack_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let cfg_dir = root.path().join("cfg");
+        let codec = root.path().join("codec");
+        let repack = root.path().join("repack");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::create_dir_all(&codec).unwrap();
+        std::fs::create_dir_all(&repack).unwrap();
+        std::fs::write(
+            cfg_dir.join("codecs.toml"),
+            "codec_dir = '../codec'\n[methods.awc]\ncmd = 'awc.exe {input} {output}'\nheader = false\n",
+        )
+        .unwrap();
+        let mut cfg = Config::load(&cfg_dir.join("codecs.toml")).unwrap();
+        assert!(cfg.program_dirs().contains(&codec));
+        // Missing now: the diagnostic names the program and lists the searched folders.
+        let missing = cfg.missing_programs("awc");
+        assert_eq!(missing.len(), 1, "{missing:?}");
+        assert!(missing[0].contains("awc.exe"), "{missing:?}");
+        assert!(missing[0].contains(&codec.display().to_string()), "{missing:?}");
+        // Unpacked into {tmp}/codec_dir only after the config was loaded: resolve finds it now.
+        std::fs::write(codec.join("awc.exe"), b"MZ").unwrap();
+        assert!(cfg.missing_programs("awc").is_empty());
+        match &cfg.resolve("awc").unwrap()[0].codec {
+            Codec::External(e) => assert_eq!(Path::new(&e.argv[0]), codec.join("awc.exe")),
+            other => panic!("{other:?}"),
+        }
+
+        // A program present only in the repack folder is found once that folder is added.
+        std::fs::remove_file(codec.join("awc.exe")).unwrap();
+        cfg.add_program_dir(&repack);
+        assert_eq!(cfg.missing_programs("awc").len(), 1);
+        std::fs::write(repack.join("awc.exe"), b"MZ").unwrap();
+        assert!(cfg.missing_programs("awc").is_empty());
+        let found = crate::programs::resolve_program("awc.exe", &cfg.program_dirs()).unwrap();
+        assert_eq!(found, repack.join("awc.exe"));
     }
 
     #[test]

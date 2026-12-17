@@ -2,11 +2,13 @@
 //! Every stage runs concurrently: built-ins on their own thread, codecs as child processes.
 
 use crate::config::{Codec, Stage};
+use crate::pause::{Pause, PauseRead, PauseWrite};
 use crate::pipe::{PipeWriter, pipe};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Instant;
@@ -36,6 +38,8 @@ pub struct Registry {
     pub aborted: Arc<std::sync::atomic::AtomicBool>,
     /// Set (before `aborted`) when it is torn down because it made no progress.
     pub stalled: Arc<std::sync::atomic::AtomicBool>,
+    pub pause: Pause,
+    pub cancel: Arc<AtomicBool>,
 }
 
 impl Registry {
@@ -44,6 +48,11 @@ impl Registry {
     fn worker(&self, label: String, f: impl FnOnce() -> Result<()> + Send + 'static) {
         let reg = self.clone();
         let run = move || {
+            let cancel = reg.cancel.clone();
+            let aborted = reg.aborted.clone();
+            if !reg.pause.wait_while_paused_checked(|| cancel.load(Ordering::Relaxed) || aborted.load(Ordering::Relaxed)) {
+                return Err(anyhow!("cancelled"));
+            }
             let r = f();
             if r.is_err() {
                 if reg.is_aborted() {
@@ -95,7 +104,7 @@ impl Registry {
         for c in self.children.lock().unwrap().iter() {
             let ch = c.child.lock().unwrap();
             let cpu = c.job.as_ref().and_then(|j| j.cpu_seconds()).or_else(|| crate::perf::cpu_seconds(&ch));
-            let wall = c.started.elapsed().as_secs_f64();
+            let wall = self.pause.active_secs_since(c.started);
             match out.iter_mut().find(|o| o.0 == c.label) {
                 Some(o) => {
                     o.1 = match (o.1, cpu) {
@@ -126,9 +135,29 @@ pub struct Ctx {
     pub host_dir: PathBuf,
     pub tune: bool,
     pub reg: Registry,
+    /// Folders searched for external decoder programs (`Config::program_dirs` plus install
+    /// context); resolution happens when the stage is built so late-unpacked tools are found.
+    pub program_dirs: Vec<PathBuf>,
     /// Deep read-ahead around codecs that stop reading while they work (`barrier_codec`); off
     /// inside 4x4, whose blocks are in memory already.
     pub readahead: bool,
+    pub pause: Pause,
+    pub cancel: Arc<AtomicBool>,
+}
+
+impl Ctx {
+    /// True while the block may go on; blocks while paused, false once cancelled or aborted.
+    fn ready(&self) -> bool {
+        self.pause.wait_while_paused_checked(|| self.cancel.load(Ordering::Relaxed) || self.reg.is_aborted())
+    }
+
+    fn pause_read(&self, input: Stream) -> Stream {
+        Box::new(PauseRead::new(input, self.pause.clone(), self.cancel.clone()).with_abort(self.reg.aborted.clone()))
+    }
+
+    fn pause_write<'a>(&self, out: &'a mut PipeWriter) -> PauseWrite<&'a mut PipeWriter> {
+        PauseWrite::new(out, self.pause.clone(), self.cancel.clone()).with_abort(self.reg.aborted.clone())
+    }
 }
 
 /// Builds the decode pipeline. `stages` are in compression order; `final_size` is the size of
@@ -139,9 +168,10 @@ pub fn build(stages: &[Stage], input: Stream, final_size: Option<u64>, ctx: &Ctx
     let mut rank = 0;
     for (i, st) in stages.iter().enumerate().rev() {
         let label = st.method.full();
+        let input = ctx.pause_read(std::mem::replace(&mut stream, Box::new(io::empty())));
         stream = match &st.codec {
-            Codec::Storing => stream,
-            Codec::FlagOnly => Box::new(FlagOnly { input: stream, label, flag_read: false }),
+            Codec::Storing => input,
+            Codec::FlagOnly => Box::new(FlagOnly { input, label, flag_read: false }),
             Codec::Lzma(params) => {
                 let params = *params;
                 let (mut w, r) = pipe(8);
@@ -149,30 +179,37 @@ pub fn build(stages: &[Stage], input: Stream, final_size: Option<u64>, ctx: &Ctx
                 // --tee-dir: its input is saved like a codec's (ranked like the next
                 // codec process: 0 when none decodes before it), so `replay` can time it alone;
                 // the name also carries the size it is told, which `replay --size` needs.
-                let (stream, teed) = tee_stage(&label, rank, false, size, stream)?;
+                let (stream, teed) = tee_stage(&label, rank, false, size, input)?;
                 let native = ctx.reg.native.clone();
                 let report = label.clone();
+                let (pause, cancel, abort) = (ctx.pause.clone(), ctx.cancel.clone(), ctx.reg.aborted.clone());
                 ctx.reg.worker(format!("lzma ({label})"), move || {
                     let (t0, c0) = (Instant::now(), crate::perf::thread_cpu_seconds());
                     let mut input = BufReader::with_capacity(IO_BUF, stream);
-                    crate::lzma::decode(&params, &mut input, &mut w, size)?;
+                    let mut out = PauseWrite::new(&mut w, pause.clone(), cancel).with_abort(abort);
+                    crate::lzma::decode(&params, &mut input, &mut out, size)?;
                     if teed {
                         // Told the size, it stops at the last byte, maybe before the end marker:
                         // the rest goes into the copy too, so it is the whole input.
                         io::copy(&mut input, &mut io::sink()).context("reading the rest of the LZMA input into its copy (--tee-dir)")?;
                     }
+                    drop(out);
                     w.finish()?;
                     if let (Some(c0), Some(c1)) = (c0, crate::perf::thread_cpu_seconds()) {
-                        native.lock().unwrap().push((report, c1 - c0, t0.elapsed().as_secs_f64()));
+                        native.lock().unwrap().push((report, c1 - c0, pause.active_secs_since(t0)));
                     }
                     Ok(())
                 });
                 Box::new(r)
             }
             Codec::External(e) => {
+                let program = crate::programs::resolve_program(&e.argv[0], &ctx.program_dirs)
+                    .map_err(|err| anyhow!("method {label}: {err}"))?;
+                let mut argv = e.argv.clone();
+                argv[0] = program.to_string_lossy().into_owned();
                 let spec = ExtSpec {
                     label,
-                    argv: e.argv.clone(),
+                    argv,
                     workdir: e.workdir.clone(),
                     input_file: e.input_file,
                     output_file: e.output_file,
@@ -184,11 +221,11 @@ pub fn build(stages: &[Stage], input: Stream, final_size: Option<u64>, ctx: &Ctx
                 rank += 1;
                 // pref (precomp 0.4.8): its stream restored in parts by several copies.
                 match crate::pcfsplit::known_pref(&spec.argv) {
-                    Some(_) if crate::pcfsplit::workers(crate::pcfsplit::Version::V048) > 1 => pref_split(spec, stream, ctx)?,
-                    _ => external(spec, stream, ctx)?,
+                    Some(_) if crate::pcfsplit::workers(crate::pcfsplit::Version::V048) > 1 => pref_split(spec, input, ctx)?,
+                    _ => external(spec, input, ctx)?,
                 }
             }
-            Codec::FourByFour(inner) => four_by_four(inner.clone(), stream, ctx, label)?,
+            Codec::FourByFour(inner) => four_by_four(inner.clone(), input, ctx, label)?,
             Codec::Cls { dll, method, performance_cores } => {
                 let host = cls_host_for(dll, &ctx.host_dir)?;
                 let spec = ExtSpec {
@@ -205,17 +242,17 @@ pub fn build(stages: &[Stage], input: Stream, final_size: Option<u64>, ctx: &Ctx
                 rank += 1;
                 // precomp.inside: its stream restored in parts by several plain precomp.exe.
                 match crate::pcfsplit::known_precomp(dll) {
-                    Some(exe) if crate::pcfsplit::workers(crate::pcfsplit::Version::V043) > 1 => precomp_split(spec, exe, stream, ctx)?,
+                    Some(exe) if crate::pcfsplit::workers(crate::pcfsplit::Version::V043) > 1 => precomp_split(spec, exe, input, ctx)?,
                     // cls-zstd: its videos decoded by several copies at once.
-                    _ if crate::bikzsplit::known(dll) && crate::bikzsplit::workers() > 1 => bink_split(spec, stream, ctx)?,
+                    _ if crate::bikzsplit::known(dll) && crate::bikzsplit::workers() > 1 => bink_split(spec, input, ctx)?,
                     // cls-lzo1xl: its LZO chunks compressed by several copies at once.
-                    _ if crate::uelrsplit::known(dll) && crate::uelrsplit::workers() > 1 => uelr_split(spec, stream, ctx)?,
-                    _ => external(spec, stream, ctx)?,
+                    _ if crate::uelrsplit::known(dll) && crate::uelrsplit::workers() > 1 => uelr_split(spec, input, ctx)?,
+                    _ => external(spec, input, ctx)?,
                 }
             }
         };
     }
-    Ok(stream)
+    Ok(ctx.pause_read(stream))
 }
 
 /// An arc.ini method with `header` on and no unpackcmd (FreeArc 0.67 C_External.cpp DeCompress
@@ -605,7 +642,7 @@ pub fn apply_child_flags(cmd: &mut Command, tune: bool) {
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let prio = if tune { crate::perf::PRIORITY_FLAGS } else { 0 };
+        let prio = crate::perf::priority_flags(tune);
         cmd.creation_flags(CREATE_NO_WINDOW | prio);
     }
     #[cfg(not(windows))]
@@ -620,6 +657,9 @@ struct Spawned {
 }
 
 fn spawn_child(spec: &ExtSpec, mut cmd: Command, ctx: &Ctx) -> Result<Spawned> {
+    if !ctx.ready() {
+        bail!("cancelled");
+    }
     cmd.stderr(Stdio::piped());
     let mut child = cmd.spawn().map_err(|e| {
         let what = format!("{}: failed to start {:?}", spec.label, spec.argv[0]);
@@ -628,6 +668,7 @@ fn spawn_child(spec: &ExtSpec, mut cmd: Command, ctx: &Ctx) -> Result<Spawned> {
             _ => anyhow::Error::new(e).context(what),
         }
     })?;
+    ctx.pause.after_process_spawn(child.id());
     let job = crate::perf::CpuJob::track(&child);
     if ctx.tune {
         crate::perf::tune_child(&child, spec.performance_cores);
@@ -684,12 +725,18 @@ fn exit_error(label: &str, status: std::process::ExitStatus, tail: &StderrTail) 
 
 /// Copies `input` into a child's stdin. A child that stops reading early (BrokenPipe) is not an
 /// error by itself: if its output comes up short, the size/CRC checks downstream catch it.
-fn feed(mut input: Stream, mut stdin: impl Write) -> Result<()> {
+fn feed(mut input: Stream, mut stdin: impl Write, pause: Pause, cancel: Arc<AtomicBool>, abort: Arc<AtomicBool>) -> Result<()> {
     let mut buf = vec![0u8; IO_BUF];
     loop {
+        if !pause.wait_while_paused_checked(|| cancel.load(Ordering::Relaxed) || abort.load(Ordering::Relaxed)) {
+            bail!("cancelled");
+        }
         let n = input.read(&mut buf).context("reading stage input")?;
         if n == 0 {
             return Ok(());
+        }
+        if !pause.wait_while_paused_checked(|| cancel.load(Ordering::Relaxed) || abort.load(Ordering::Relaxed)) {
+            bail!("cancelled");
         }
         match stdin.write_all(&buf[..n]) {
             Ok(()) => {}
@@ -848,7 +895,15 @@ fn external_untee(spec: ExtSpec, mut input: Stream, ctx: &Ctx) -> Result<Stream>
                     let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
                     let (reg, native, label) = (ctx.reg.clone(), ctx.reg.native.clone(), format!("{} (in arc-unpack)", spec.label));
                     let report = move |cpu: f64, wall: f64| native.lock().unwrap().push((label.clone(), cpu, wall));
-                    return Ok(crate::zstdrec::run(&lib, input, threads, move |l, f| reg.worker(l, f), report));
+                    return Ok(crate::zstdrec::run_paused(
+                        &lib,
+                        input,
+                        threads,
+                        move |l, f| reg.worker(l, f),
+                        report,
+                        ctx.pause.clone(),
+                        ctx.cancel.clone(),
+                    ));
                 }
                 Err(e) => eprintln!("note: {}: {e:#}; zstdrec.exe decodes it", spec.label),
             }
@@ -895,7 +950,8 @@ fn external_untee(spec: ExtSpec, mut input: Stream, ctx: &Ctx) -> Result<Stream>
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
         let sp = spawn_child(&spec, cmd, ctx)?;
         let stdin = sp.stdin.unwrap();
-        ctx.reg.worker(format!("feed {}", spec.label), move || feed(input, stdin));
+        let (pause, cancel, abort) = (ctx.pause.clone(), ctx.cancel.clone(), ctx.reg.aborted.clone());
+        ctx.reg.worker(format!("feed {}", spec.label), move || feed(input, stdin, pause, cancel, abort));
         let label = spec.label.clone();
         let out: Stream = Box::new(ChildOut {
             out: sp.stdout.unwrap(),
@@ -925,7 +981,9 @@ fn external_untee(spec: ExtSpec, mut input: Stream, ctx: &Ctx) -> Result<Stream>
             }
             match flag[0] {
                 0 => {
-                    io::copy(&mut input, &mut w).context("copying stored stage data")?;
+                    let mut out = ctx2.pause_write(&mut w);
+                    io::copy(&mut input, &mut out).context("copying stored stage data")?;
+                    drop(out);
                     w.finish()?;
                     return Ok(());
                 }
@@ -940,7 +998,9 @@ fn external_untee(spec: ExtSpec, mut input: Stream, ctx: &Ctx) -> Result<Stream>
             input.read_to_end(&mut packed).context("reading the bcm stage's input")?;
             match bcm_here(&spec.label, &packed, &ctx2) {
                 Ok((spill, cleanup)) => {
-                    io::copy(&mut BufReader::with_capacity(IO_BUF, spill), &mut w).context("passing on what bcm decoded")?;
+                    let mut out = ctx2.pause_write(&mut w);
+                    io::copy(&mut BufReader::with_capacity(IO_BUF, spill), &mut out).context("passing on what bcm decoded")?;
+                    drop(out);
                     drop(cleanup);
                     w.finish()?;
                     return Ok(());
@@ -971,11 +1031,11 @@ fn bcm_here(label: &str, packed: &[u8], ctx: &Ctx) -> Result<(std::fs::File, Cle
     let file = std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&path).with_context(|| format!("create {}", path.display()))?;
     let (t0, c0) = (Instant::now(), crate::perf::thread_cpu_seconds());
     let mut out = io::BufWriter::with_capacity(IO_BUF, file);
-    crate::bcm::decode(packed, &mut out)?;
+    crate::bcm::decode_paused(packed, &mut out, &ctx.pause, &ctx.cancel)?;
     let mut file = out.into_inner().map_err(|e| e.into_error())?;
     file.seek(io::SeekFrom::Start(0))?;
     if let (Some(c0), Some(c1)) = (c0, crate::perf::thread_cpu_seconds()) {
-        ctx.reg.native.lock().unwrap().push((format!("{label} (in arc-unpack)"), c1 - c0, t0.elapsed().as_secs_f64()));
+        ctx.reg.native.lock().unwrap().push((format!("{label} (in arc-unpack)"), c1 - c0, ctx.pause.active_secs_since(t0)));
     }
     Ok((file, cleanup))
 }
@@ -987,15 +1047,18 @@ fn bcm_here(label: &str, packed: &[u8], ctx: &Ctx) -> Result<(std::fs::File, Cle
 fn xz_here(label: &str, input: Stream, ctx: &Ctx) -> Stream {
     let (mut w, r) = pipe(8);
     let (native, report, tune) = (ctx.reg.native.clone(), format!("{label} (in arc-unpack)"), ctx.tune);
+    let (pause, cancel, abort) = (ctx.pause.clone(), ctx.cancel.clone(), ctx.reg.aborted.clone());
     ctx.reg.worker(report.clone(), move || {
         if tune {
             crate::perf::raise_stage_thread();
         }
         let (t0, c0) = (Instant::now(), crate::perf::thread_cpu_seconds());
-        crate::xz::decode(&mut BufReader::with_capacity(IO_BUF, input), &mut w)?;
+        let mut out = PauseWrite::new(&mut w, pause.clone(), cancel).with_abort(abort);
+        crate::xz::decode(&mut BufReader::with_capacity(IO_BUF, input), &mut out)?;
+        drop(out);
         w.finish()?;
         if let (Some(c0), Some(c1)) = (c0, crate::perf::thread_cpu_seconds()) {
-            native.lock().unwrap().push((report, c1 - c0, t0.elapsed().as_secs_f64()));
+            native.lock().unwrap().push((report, c1 - c0, pause.active_secs_since(t0)));
         }
         Ok(())
     });
@@ -1060,12 +1123,19 @@ fn readahead(mut input: Stream, mib: usize, label: String, ctx: &Ctx) -> Stream 
     }
     let depth = (mib as u64).min(cap).max(8) as usize;
     let (mut w, r) = pipe(depth);
+    let ctx2 = ctx.clone();
     ctx.reg.worker(label, move || {
         let mut buf = vec![0u8; crate::pipe::CHUNK];
         loop {
+            if !ctx2.ready() {
+                bail!("cancelled");
+            }
             let n = input.read(&mut buf).context("reading stage input")?;
             if n == 0 {
                 break;
+            }
+            if !ctx2.ready() {
+                bail!("cancelled");
             }
             match w.write_all(&buf[..n]) {
                 Ok(()) => {}
@@ -1098,13 +1168,18 @@ fn precomp_split(spec: ExtSpec, exe: PathBuf, input: Stream, ctx: &Ctx) -> Resul
         }
     };
     let (label, rank, tune, reg) = (format!("{} (split)", spec.label), spec.rank, ctx.tune, ctx.reg.clone());
+    let (pause, cancel, abort) = (ctx.pause.clone(), ctx.cancel.clone(), ctx.reg.aborted.clone());
     let spawn: crate::pcfsplit::Spawn = Box::new(move |dir: &Path, pcf: &Path, out: &Path| {
+        if !pause.wait_while_paused_checked(|| cancel.load(Ordering::Relaxed) || abort.load(Ordering::Relaxed)) {
+            bail!("{label}: cancelled");
+        }
         // (Absolute paths: the exe's hooks take names starting with "null" or "out" as its pipe.)
         let mut cmd = Command::new(&exe);
         cmd.arg("-r").arg(format!("-o{}", out.display())).arg(pcf).current_dir(dir);
         cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
         apply_child_flags(&mut cmd, tune);
         let child = cmd.spawn().with_context(|| format!("{label}: failed to start {}", exe.display()))?;
+        pause.after_process_spawn(child.id());
         let job = crate::perf::CpuJob::track(&child);
         if tune {
             crate::perf::tune_child(&child, false);
@@ -1140,7 +1215,11 @@ fn pref_split(spec: ExtSpec, input: Stream, ctx: &Ctx) -> Result<Stream> {
     };
     let (label, rank, tune, reg) = (format!("{} (split)", spec.label), spec.rank, ctx.tune, ctx.reg.clone());
     let (exe, args) = (PathBuf::from(&spec.argv[0]), spec.argv[1..].to_vec());
+    let (pause, cancel, abort) = (ctx.pause.clone(), ctx.cancel.clone(), ctx.reg.aborted.clone());
     let spawn: crate::pcfsplit::Spawn = Box::new(move |dir: &Path, pcf: &Path, out: &Path| {
+        if !pause.wait_while_paused_checked(|| cancel.load(Ordering::Relaxed) || abort.load(Ordering::Relaxed)) {
+            bail!("{label}: cancelled");
+        }
         let mut cmd = Command::new(&exe);
         cmd.args(&args).current_dir(dir);
         let stdin = std::fs::File::open(pcf).with_context(|| format!("open {}", pcf.display()))?;
@@ -1148,6 +1227,7 @@ fn pref_split(spec: ExtSpec, input: Stream, ctx: &Ctx) -> Result<Stream> {
         cmd.stdin(stdin).stdout(stdout).stderr(Stdio::null());
         apply_child_flags(&mut cmd, tune);
         let child = cmd.spawn().with_context(|| format!("{label}: failed to start {}", exe.display()))?;
+        pause.after_process_spawn(child.id());
         let job = crate::perf::CpuJob::track(&child);
         if tune {
             crate::perf::tune_child(&child, false);
@@ -1352,13 +1432,16 @@ fn run_process(spec: &ExtSpec, mut input: Stream, w: &mut PipeWriter, ctx: &Ctx)
     cmd.stdin(if spec.input_file { Stdio::null() } else { Stdio::piped() });
     cmd.stdout(if spec.output_file { Stdio::null() } else { Stdio::piped() });
     let sp = spawn_child(spec, cmd, ctx)?;
-    let feeder = sp.stdin.map(|s| std::thread::spawn(move || feed(input, s)));
+    let (pause, cancel, abort) = (ctx.pause.clone(), ctx.cancel.clone(), ctx.reg.aborted.clone());
+    let feeder = sp.stdin.map(|s| std::thread::spawn(move || feed(input, s, pause, cancel, abort)));
     // The output is read in pieces of up to 1 MiB: io::copy from a BufReader fills its buffer,
     // where on its own it reads 8 KiB at a time, a ReadFile each (16,384 for a 128 MB
     // 4x4:b128mb:rzw block's output file; `replay` of 512 MB through testfilter with an output
     // file: 66,055 read calls before, 1,031 after, the same through its stdout: 66,582 and 1,558).
+    let mut outw = PauseWrite::new(&mut *w, ctx.pause.clone(), ctx.cancel.clone()).with_abort(ctx.reg.aborted.clone());
     if let Some(out) = sp.stdout {
-        io::copy(&mut BufReader::with_capacity(IO_BUF, out), w).context("reading codec stdout")?;
+        let out = PauseRead::new(out, ctx.pause.clone(), ctx.cancel.clone()).with_abort(ctx.reg.aborted.clone());
+        io::copy(&mut BufReader::with_capacity(IO_BUF, out), &mut outw).context("reading codec stdout")?;
     }
     let status = sp.child.lock().unwrap().wait()?;
     if let Some(f) = feeder {
@@ -1367,9 +1450,11 @@ fn run_process(spec: &ExtSpec, mut input: Stream, w: &mut PipeWriter, ctx: &Ctx)
     if !status.success() {
         return Err(exit_error(&spec.label, status, &sp.stderr_tail));
     }
+    drop(outw);
     if spec.output_file {
         let f = std::fs::File::open(&out_file).context("codec did not create its output file")?;
-        io::copy(&mut BufReader::with_capacity(IO_BUF, f), w)?;
+        let mut outw = PauseWrite::new(&mut *w, ctx.pause.clone(), ctx.cancel.clone()).with_abort(ctx.reg.aborted.clone());
+        io::copy(&mut BufReader::with_capacity(IO_BUF, f), &mut outw)?;
     }
     Ok(())
 }
@@ -1524,7 +1609,7 @@ mod tests {
             expect.extend_from_slice(&block);
         }
         let stages = Config::default().resolve("4x4:b1mb:storing").unwrap();
-        let ctx = Ctx { temp_dir: std::env::temp_dir(), host_dir: std::env::temp_dir(), tune: false, reg: Registry::default(), readahead: true };
+        let ctx = Ctx { temp_dir: std::env::temp_dir(), host_dir: std::env::temp_dir(), tune: false, reg: Registry::default(), program_dirs: Vec::new(), pause: Default::default(), cancel: Default::default(), readahead: true };
         let mut out = Vec::new();
         build(&stages, Box::new(io::Cursor::new(data)), Some(expect.len() as u64), &ctx).unwrap().read_to_end(&mut out).unwrap();
         assert!(ctx.reg.join().is_empty());
@@ -1535,7 +1620,7 @@ mod tests {
     /// them reaches a block, and the buffers come back after use.
     #[test]
     fn reused_four_by_four_buffers_hold_only_their_block() {
-        let ctx = Ctx { temp_dir: std::env::temp_dir(), host_dir: std::env::temp_dir(), tune: false, reg: Registry::default(), readahead: false };
+        let ctx = Ctx { temp_dir: std::env::temp_dir(), host_dir: std::env::temp_dir(), tune: false, reg: Registry::default(), program_dirs: Vec::new(), pause: Default::default(), cancel: Default::default(), readahead: false };
         let storing = Config::default().resolve("storing").unwrap();
         let b = BlockBuffers::new(2);
         for n in [9000, 3000] {
@@ -1572,7 +1657,7 @@ mod tests {
             expect.extend_from_slice(&block);
         }
         let stages = Config::default().resolve("4x4:b1mb:storing").unwrap();
-        let ctx = Ctx { temp_dir: std::env::temp_dir(), host_dir: std::env::temp_dir(), tune: false, reg: Registry::default(), readahead: true };
+        let ctx = Ctx { temp_dir: std::env::temp_dir(), host_dir: std::env::temp_dir(), tune: false, reg: Registry::default(), program_dirs: Vec::new(), pause: Default::default(), cancel: Default::default(), readahead: true };
         let mut out = Vec::new();
         build(&stages, Box::new(io::Cursor::new(data)), Some(expect.len() as u64), &ctx).unwrap().read_to_end(&mut out).unwrap();
         assert!(ctx.reg.join().is_empty());
@@ -1585,7 +1670,7 @@ mod tests {
     fn flag_only_stage_drops_the_flag_byte() {
         let cfg: Config = toml::from_str("[methods.woohoo]\ncmd = ''").unwrap();
         let stages = cfg.resolve("woohoo").unwrap();
-        let ctx = Ctx { temp_dir: std::env::temp_dir(), host_dir: std::env::temp_dir(), tune: false, reg: Registry::default(), readahead: false };
+        let ctx = Ctx { temp_dir: std::env::temp_dir(), host_dir: std::env::temp_dir(), tune: false, reg: Registry::default(), program_dirs: Vec::new(), pause: Default::default(), cancel: Default::default(), readahead: false };
         let decode = |input: Vec<u8>| {
             let mut out = Vec::new();
             build(&stages, Box::new(io::Cursor::new(input)), None, &ctx).unwrap().read_to_end(&mut out).map(|_| out)
@@ -1604,7 +1689,7 @@ mod tests {
 
     #[test]
     fn readahead_passes_bytes_and_errors_on() {
-        let ctx = Ctx { temp_dir: std::env::temp_dir(), host_dir: std::env::temp_dir(), tune: false, reg: Registry::default(), readahead: true };
+        let ctx = Ctx { temp_dir: std::env::temp_dir(), host_dir: std::env::temp_dir(), tune: false, reg: Registry::default(), program_dirs: Vec::new(), pause: Default::default(), cancel: Default::default(), readahead: true };
         let data: Vec<u8> = (0..(3usize << 20) + 17).map(|i| (i * 7) as u8).collect();
         let mut out = Vec::new();
         readahead(Box::new(io::Cursor::new(data.clone())), 16, "t".into(), &ctx).read_to_end(&mut out).unwrap();
@@ -1634,7 +1719,7 @@ mod tests {
         let data = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/xz/dict-4k-crc32.xz")).unwrap();
         let mut expect = Vec::new();
         crate::xz::decode(&mut &data[..], &mut expect).unwrap();
-        let ctx = Ctx { temp_dir: std::env::temp_dir(), host_dir: std::env::temp_dir(), tune: true, reg: Registry::default(), readahead: true };
+        let ctx = Ctx { temp_dir: std::env::temp_dir(), host_dir: std::env::temp_dir(), tune: true, reg: Registry::default(), program_dirs: Vec::new(), pause: Default::default(), cancel: Default::default(), readahead: true };
         let mut out = Vec::new();
         xz_here("lzma2", Box::new(io::Cursor::new(data.clone())), &ctx).read_to_end(&mut out).unwrap();
         assert!(ctx.reg.join().is_empty());
@@ -1657,7 +1742,7 @@ mod tests {
         crate::bcm::decode(&data, &mut expect).unwrap();
         let tmp = std::env::temp_dir().join(format!("arcunp-bcm-stage-{}", std::process::id()));
         std::fs::create_dir_all(&tmp).unwrap();
-        let ctx = Ctx { temp_dir: tmp.clone(), host_dir: tmp.clone(), tune: false, reg: Registry::default(), readahead: true };
+        let ctx = Ctx { temp_dir: tmp.clone(), host_dir: tmp.clone(), tune: false, reg: Registry::default(), program_dirs: Vec::new(), pause: Default::default(), cancel: Default::default(), readahead: true };
         let (mut spill, cleanup) = bcm_here("bcm", &data, &ctx).unwrap();
         let mut out = Vec::new();
         spill.read_to_end(&mut out).unwrap();

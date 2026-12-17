@@ -221,6 +221,18 @@ pub fn run(
     run_thread: impl Fn(String, Box<dyn FnOnce() -> Result<()> + Send>),
     report: impl Fn(f64, f64) + Send + Sync + 'static,
 ) -> Stream {
+    run_paused(lib, input, workers, run_thread, report, crate::pause::Pause::default(), Arc::new(std::sync::atomic::AtomicBool::new(false)))
+}
+
+pub fn run_paused(
+    lib: &Library,
+    input: Stream,
+    workers: usize,
+    run_thread: impl Fn(String, Box<dyn FnOnce() -> Result<()> + Send>),
+    report: impl Fn(f64, f64) + Send + Sync + 'static,
+    pause: crate::pause::Pause,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+) -> Stream {
     let z = lib.0;
     let coord = Arc::new(Coord { s: Mutex::new(Shared::default()), cv: Condvar::new(), budget: budget() });
     {
@@ -238,14 +250,14 @@ pub fn run(
     }
     let report = Arc::new(report);
     for w in 0..workers.max(1) {
-        let (coord, report) = (coord.clone(), report.clone());
+        let (coord, report, pause, cancel) = (coord.clone(), report.clone(), pause.clone(), cancel.clone());
         std::thread::Builder::new()
             .name(format!("zstdrec {w}"))
             .spawn(move || {
                 let (t0, c0) = (std::time::Instant::now(), crate::perf::thread_cpu_seconds());
-                compress_jobs(&coord, z);
+                compress_jobs(&coord, z, pause.clone(), cancel);
                 if let (Some(c0), Some(c1)) = (c0, crate::perf::thread_cpu_seconds()) {
-                    report(c1 - c0, t0.elapsed().as_secs_f64());
+                    report(c1 - c0, pause.active_secs_since(t0));
                 }
             })
             .expect("spawn thread");
@@ -321,8 +333,11 @@ fn read_groups(mut input: Stream, coord: &Coord) -> Result<()> {
     Ok(())
 }
 
-fn compress_jobs(coord: &Coord, z: Zstd) {
+fn compress_jobs(coord: &Coord, z: Zstd, pause: crate::pause::Pause, cancel: Arc<std::sync::atomic::AtomicBool>) {
     loop {
+        if !pause.wait_while_paused_cancelled(&cancel) {
+            return coord.fail("cancelled".into());
+        }
         let (id, level, data) = {
             let mut s = coord.s.lock().unwrap();
             loop {
@@ -338,6 +353,9 @@ fn compress_jobs(coord: &Coord, z: Zstd) {
                 s = coord.cv.wait(s).unwrap();
             }
         };
+        if !pause.wait_while_paused_cancelled(&cancel) {
+            return coord.fail("cancelled".into());
+        }
         match z.record(&data, level) {
             Ok(out) => {
                 drop(data);

@@ -8,6 +8,7 @@ use crate::format::{Archive, Checksum, DataBlock, Entry};
 use crate::stage::{self, Ctx, Registry, Stream};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
@@ -17,6 +18,21 @@ use std::time::{Duration, Instant, SystemTime};
 
 const CHUNK: usize = 4 << 20;
 
+/// Up-front validation failed because one or more methods have no usable decoder (including a
+/// missing external decoder program). Kept as a typed error so callers that report a final
+/// summary can still show it alongside the diagnostic.
+#[derive(Debug)]
+pub struct MissingDecoders(pub String);
+
+impl std::fmt::Display for MissingDecoders {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for MissingDecoders {}
+
+#[derive(Clone)]
 pub struct Options {
     /// None = test mode (decode + verify CRCs, write nothing).
     pub out_dir: Option<PathBuf>,
@@ -31,6 +47,8 @@ pub struct Options {
     pub stall_timeout: u64,
     /// Set to stop: running blocks are killed, queued ones are skipped.
     pub cancel: Arc<AtomicBool>,
+    /// Hot pause/resume control (child processes suspended, workers wait, timers exclude pause).
+    pub pause: crate::pause::Pause,
     /// At most this many memory-heavy jobs at once (0 = no limit). The limit is machine-wide:
     /// slots are shared with every other arc-unpack process.
     pub heavy_jobs: usize,
@@ -48,6 +66,96 @@ pub struct Options {
     /// Told about every file written in full (src/publish.rs): `out_dir` is then a staging
     /// folder, and it moves the files on in the archive's order.
     pub publish: Option<Arc<crate::publish::Publisher>>,
+    /// Retry support: when set, only this block of the archive is extracted/verified.
+    pub only_block: Option<usize>,
+    /// Optional shared error queue: every failed task (with its full execution context) is
+    /// also pushed here so a caller can retry it later.
+    pub failed_tasks: Option<Arc<Mutex<Vec<FailedTask>>>>,
+}
+
+/// A failed extraction task kept in the error queue with the context needed to retry it:
+/// the archive and block (or whole archive), its method/label/error, and a clone of the
+/// extraction options and codec config it was running with.
+#[derive(Clone)]
+pub struct FailedTask {
+    pub archive: PathBuf,
+    /// Block index for block jobs; None for a whole-archive (unarc) job.
+    pub block: Option<usize>,
+    pub label: String,
+    pub method: String,
+    pub error: String,
+    pub compressed: u64,
+    pub output: u64,
+    /// How many times this task has been attempted (1 = the original run failed).
+    pub attempts: u32,
+    pub config: crate::config::Config,
+    pub options: Options,
+}
+
+impl FailedTask {
+    /// Removes files this failed task may have partly written under its output folder, and its
+    /// resume marker if one exists, so a retry starts clean.
+    pub fn cleanup_partial_files(&self) -> Result<Vec<PathBuf>> {
+        let archive = Archive::open(&self.archive).with_context(|| format!("open {}", self.archive.display()))?;
+        let mut removed = Vec::new();
+        if let Some(out) = &self.options.out_dir {
+            let entries: Vec<&Entry> = match self.block {
+                Some(i) => match archive.blocks.get(i) {
+                    Some(b) => archive.entries[b.entries()].iter().collect(),
+                    None => Vec::new(),
+                },
+                None => archive.entries.iter().collect(),
+            };
+            for e in entries.into_iter().filter(|e| !e.is_dir) {
+                let path = safe_join(out, &e.path)?;
+                if path.is_file() && std::fs::remove_file(&path).is_ok() {
+                    removed.push(path);
+                }
+            }
+        }
+        if let Some(done_dir) = &self.options.done_dir {
+            let part = self.block.map_or_else(|| "all".to_string(), |i| i.to_string());
+            let marker = done_dir.join(format!("{}-{}-{}.done", archive.name(), part, archive.len));
+            if marker.is_file() {
+                let _ = std::fs::remove_file(&marker);
+            }
+        }
+        Ok(removed)
+    }
+
+    /// Retries just this task after cleaning its partial files, returning the retry run's
+    /// summary. On failure `self.error` is updated with the new error.
+    pub fn retry(&mut self, sink: &Sink) -> Result<Summary> {
+        self.retry_with_control(sink, Arc::new(AtomicBool::new(false)), crate::pause::Pause::new())
+    }
+
+    /// `retry`, with caller-owned cancel and pause controls (used by the UI).
+    pub fn retry_with_control(&mut self, sink: &Sink, cancel: Arc<AtomicBool>, pause: crate::pause::Pause) -> Result<Summary> {
+        let removed = self.cleanup_partial_files()?;
+        if !removed.is_empty() {
+            events::info(sink, format!("{}: removed {} partial file(s) before retrying", self.label, removed.len()));
+        }
+        let mut options = self.options.clone();
+        options.cancel = cancel;
+        options.pause = pause;
+        options.failed_tasks = None;
+        options.only_block = self.block;
+        let archive = Archive::open(&self.archive).with_context(|| format!("open {}", self.archive.display()))?;
+        self.attempts = self.attempts.saturating_add(1);
+        let result = run(vec![archive], &self.config, &options, sink);
+        match &result {
+            Ok(s) if s.cancelled => self.error = "cancelled".into(),
+            Ok(s) if !s.problems.is_empty() => self.error = s.problems.join("; "),
+            Ok(_) => self.error.clear(),
+            Err(e) => self.error = format!("{e:#}"),
+        }
+        result
+    }
+}
+
+/// Retries one failed task, cleaning its partial output first.
+pub fn retry_failed_task(task: &mut FailedTask, sink: &Sink) -> Result<Summary> {
+    task.retry(sink)
 }
 
 /// Expected MD5 of one installed file.
@@ -91,6 +199,10 @@ pub struct Summary {
     pub cancelled: bool,
     /// Jobs skipped because an earlier run already finished them (resume).
     pub skipped: u64,
+    /// Archives whose every job succeeded and had no problem (for per-archive checkpoints).
+    pub completed_archives: Vec<String>,
+    /// Failed extraction tasks with their full context, for the manual retry queue.
+    pub failures: Vec<FailedTask>,
 }
 
 enum JobKind {
@@ -148,6 +260,38 @@ fn has_data(b: &DataBlock) -> bool {
     b.origsize > 0
 }
 
+fn failed_task(opts: &Options, job: &Job, cfg: &Config, label: &str, error: String) -> FailedTask {
+    let mut options = opts.clone();
+    options.failed_tasks = None;
+    options.only_block = None;
+    FailedTask {
+        archive: job.archive.path.clone(),
+        block: match job.kind {
+            JobKind::Block(i) => Some(i),
+            JobKind::Unarc => None,
+        },
+        label: label.to_string(),
+        method: job.method(),
+        error,
+        compressed: job.compsize(),
+        output: job.origsize(),
+        attempts: 1,
+        config: cfg.clone(),
+        options,
+    }
+}
+
+fn record_failure(summary: &mut Summary, opts: &Options, job: &Job, cfg: &Config, label: &str, error: String) {
+    if opts.cancel.load(Ordering::Relaxed) {
+        return;
+    }
+    let task = failed_task(opts, job, cfg, label, error);
+    if let Some(queue) = &opts.failed_tasks {
+        queue.lock().unwrap().push(task.clone());
+    }
+    summary.failures.push(task);
+}
+
 /// Whether `run` hands this archive to unarc.dll whole: a block uses a method arc-unpack doesn't
 /// decode itself, or its directory does (`Archive::unlisted`), and the installer has unarc.dll.
 pub fn goes_to_unarc(a: &Archive, cfg: &Config) -> bool {
@@ -165,8 +309,12 @@ pub fn run(archives: Vec<Archive>, cfg: &Config, opts: &Options, sink: &Sink) ->
     let mut jobs = Vec::new();
     // Blocks without data that have empty files to make (make_empty_files).
     let mut empties = Vec::new();
+    let failed_archives: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
     for a in &archives {
         if goes_to_unarc(a, cfg) {
+            if opts.only_block.is_some() {
+                continue;
+            }
             if let Some(why) = &a.unlisted {
                 events::info(sink, format!("{}: {why}: unarc.dll extracts it whole", a.name()));
             }
@@ -177,12 +325,16 @@ pub fn run(archives: Vec<Archive>, cfg: &Config, opts: &Options, sink: &Sink) ->
             let msg = format!("{}: {why}, and no unarc.dll is configured to read it", a.name());
             if opts.skip_missing {
                 events::warn(sink, format!("skipping {msg}"));
+                failed_archives.lock().unwrap().insert(a.name());
             } else {
                 missing.push(msg);
             }
             continue;
         }
         for (i, b) in a.blocks.iter().enumerate() {
+            if opts.only_block.is_some_and(|only| only != i) {
+                continue;
+            }
             if !has_data(b) {
                 // Not decoded, so its method needs no decoder. Its folders are made with all
                 // the others (create_dirs).
@@ -191,18 +343,25 @@ pub fn run(archives: Vec<Archive>, cfg: &Config, opts: &Options, sink: &Sink) ->
                 }
                 continue;
             }
-            let m = cfg.missing(&b.method);
+            let mut m = cfg.missing(&b.method);
+            if m.is_empty() {
+                m = cfg.missing_programs(&b.method);
+            }
             if m.is_empty() {
                 jobs.push(Job { archive: a.clone(), kind: JobKind::Block(i) });
             } else if opts.skip_missing {
                 events::warn(sink, format!("skipping {} block {i} ({}): no decoder for {}", a.name(), b.method, m.join(", ")));
+                failed_archives.lock().unwrap().insert(a.name());
             } else {
                 missing.extend(m.into_iter().map(|m| format!("{} block {i}: {m}", a.name())));
             }
         }
     }
     if !missing.is_empty() {
-        bail!("missing decoders (use --skip-missing to extract the rest):\n  {}", missing.join("\n  "));
+        return Err(anyhow::Error::new(MissingDecoders(format!(
+            "missing decoders (use --skip-missing to extract the rest):\n  {}",
+            missing.join("\n  ")
+        ))));
     }
 
     // Without administrator rights these codecs can't create their shared memory: they fail, and
@@ -229,10 +388,17 @@ pub fn run(archives: Vec<Archive>, cfg: &Config, opts: &Options, sink: &Sink) ->
             a.name()
         ));
     }
+    let remaining_archives: Arc<Mutex<HashMap<String, usize>>> = {
+        let mut counts: HashMap<String, usize> = archives.iter().map(|a| (a.name(), 0)).collect();
+        for j in jobs.iter().chain(empties.iter()) {
+            *counts.entry(j.archive.name()).or_default() += 1;
+        }
+        Arc::new(Mutex::new(counts))
+    };
     if let Some(out) = &opts.out_dir {
         create_dirs(&archives, out, opts.overwrite, &mut summary)?;
     }
-    make_empty_files(&empties, opts, sink, &mut summary);
+    make_empty_files(&empties, opts, cfg, sink, &mut summary, &remaining_archives, &failed_archives);
 
     jobs.sort_by_key(|j| std::cmp::Reverse(j.compsize()));
     sink(Event::Plan {
@@ -281,9 +447,15 @@ pub fn run(archives: Vec<Archive>, cfg: &Config, opts: &Options, sink: &Sink) ->
         let mut workers = Vec::new();
         for _ in 0..opts.jobs.max(1) {
             let summary = summary.clone();
+            let remaining_archives = remaining_archives.clone();
+            let failed_archives = failed_archives.clone();
             let (queue, wake) = (&queue, &wake);
             workers.push(s.spawn(move || {
-                while let Some((id, job, heavy, slot)) = next_job(queue, wake, opts, sink) {
+                loop {
+                    if !opts.pause.wait_while_paused_cancelled(&opts.cancel) {
+                        break;
+                    }
+                    let Some((id, job, heavy, slot)) = next_job(queue, wake, opts, sink) else { break };
                     if let Some(f) = &opts.first_job_started {
                         f.store(true, Ordering::Relaxed);
                     }
@@ -292,6 +464,9 @@ pub fn run(archives: Vec<Archive>, cfg: &Config, opts: &Options, sink: &Sink) ->
                     if marker.as_ref().is_some_and(|m| m.is_file()) {
                         events::info(sink, format!("{label}: already extracted by an earlier run, skipping"));
                         summary.lock().unwrap().skipped += 1;
+                        if let Some(n) = remaining_archives.lock().unwrap().get_mut(&job.archive.name()) {
+                            *n = n.saturating_sub(1);
+                        }
                         drop(slot);
                         if heavy {
                             queue.lock().unwrap().heavy_running -= 1;
@@ -325,16 +500,20 @@ pub fn run(archives: Vec<Archive>, cfg: &Config, opts: &Options, sink: &Sink) ->
                         JobKind::Unarc => run_unarc(&job.archive, cfg, opts, id, sink),
                     };
                     drop(proxies);
-                    let secs = started.elapsed().as_secs_f64();
+                    let secs = opts.pause.active_secs_since(started);
                     let mut sm = summary.lock().unwrap();
                     match res {
                         Ok(r) => {
+                            let ok = r.problems.is_empty();
+                            if !ok {
+                                failed_archives.lock().unwrap().insert(job.archive.name());
+                                record_failure(&mut sm, opts, &job, cfg, &label, r.problems.join("; "));
+                            }
                             if let Some(m) = &marker
-                                && r.problems.is_empty()
+                                && ok
                             {
                                 let _ = std::fs::create_dir_all(m.parent().unwrap());
-                                let _ = std::fs::write(m, format!("{} files
-", r.files_ok + r.files_unverified));
+                                let _ = std::fs::write(m, format!("{} files\n", r.files_ok + r.files_unverified));
                             }
                             sm.files_ok += r.files_ok;
                             sm.files_unverified += r.files_unverified;
@@ -351,10 +530,15 @@ pub fn run(archives: Vec<Archive>, cfg: &Config, opts: &Options, sink: &Sink) ->
                             });
                         }
                         Err(e) => {
+                            failed_archives.lock().unwrap().insert(job.archive.name());
                             let msg = format!("{e:#}");
+                            record_failure(&mut sm, opts, &job, cfg, &label, msg.clone());
                             sm.problems.push(format!("{label}: {msg}"));
                             sink(Event::JobFinished { id, label, files: 0, output: 0, secs, codecs: Vec::new(), error: Some(msg) });
                         }
+                    }
+                    if let Some(n) = remaining_archives.lock().unwrap().get_mut(&job.archive.name()) {
+                        *n = n.saturating_sub(1);
                     }
                     drop(sm);
                     drop(slot);
@@ -373,6 +557,19 @@ pub fn run(archives: Vec<Archive>, cfg: &Config, opts: &Options, sink: &Sink) ->
     let mut summary = Arc::try_unwrap(summary).ok().unwrap().into_inner().unwrap();
     summary.problems.extend(dialogs.into_inner().unwrap().into_iter().map(|m| format!("codec error dialog: {m}")));
     summary.cancelled = opts.cancel.load(Ordering::Relaxed);
+    {
+        let remaining = remaining_archives.lock().unwrap();
+        let failed = failed_archives.lock().unwrap();
+        for a in &archives {
+            let name = a.name();
+            if remaining.get(&name).copied().unwrap_or(0) == 0
+                && !failed.contains(&name)
+                && !summary.completed_archives.iter().any(|done| done.eq_ignore_ascii_case(&name))
+            {
+                summary.completed_archives.push(name);
+            }
+        }
+    }
     Ok(summary)
 }
 
@@ -382,10 +579,18 @@ pub fn run(archives: Vec<Archive>, cfg: &Config, opts: &Options, sink: &Sink) ->
 /// publish). Before any block is decoded: FreeArc makes them when it reaches their block, so a
 /// file of the same name in a later block still replaces one. Each block leaves a resume
 /// marker like a decoded one, so a resumed install doesn't empty a file a later archive wrote.
-fn make_empty_files(jobs: &[Job], opts: &Options, sink: &Sink, summary: &mut Summary) {
+fn make_empty_files(
+    jobs: &[Job],
+    opts: &Options,
+    cfg: &Config,
+    sink: &Sink,
+    summary: &mut Summary,
+    remaining_archives: &Mutex<HashMap<String, usize>>,
+    failed_archives: &Mutex<HashSet<String>>,
+) {
     for job in jobs {
         let JobKind::Block(i) = job.kind else { continue };
-        if opts.cancel.load(Ordering::Relaxed) {
+        if !opts.pause.wait_while_paused_cancelled(&opts.cancel) {
             return;
         }
         let label = job.label();
@@ -393,6 +598,9 @@ fn make_empty_files(jobs: &[Job], opts: &Options, sink: &Sink, summary: &mut Sum
         if marker.as_ref().is_some_and(|m| m.is_file()) {
             events::info(sink, format!("{label}: already extracted by an earlier run, skipping"));
             summary.skipped += 1;
+            if let Some(n) = remaining_archives.lock().unwrap().get_mut(&job.archive.name()) {
+                *n = n.saturating_sub(1);
+            }
             continue;
         }
         let b = &job.archive.blocks[i];
@@ -401,8 +609,13 @@ fn make_empty_files(jobs: &[Job], opts: &Options, sink: &Sink, summary: &mut Sum
         events::info(sink, format!("{label}: not decoded, none of its {files} file(s) has data ({})", b.method));
         match split(Box::new(std::io::empty()), entries, b.first_entry, opts, job.archive.checksum) {
             Ok(r) => {
+                let ok = r.problems.is_empty();
+                if !ok {
+                    failed_archives.lock().unwrap().insert(job.archive.name());
+                    record_failure(summary, opts, job, cfg, &label, r.problems.join("; "));
+                }
                 if let Some(m) = &marker
-                    && r.problems.is_empty()
+                    && ok
                 {
                     let _ = std::fs::create_dir_all(m.parent().unwrap());
                     let _ = std::fs::write(m, format!("{} files\n", r.files_ok + r.files_unverified));
@@ -411,7 +624,15 @@ fn make_empty_files(jobs: &[Job], opts: &Options, sink: &Sink, summary: &mut Sum
                 summary.files_unverified += r.files_unverified;
                 summary.problems.extend(r.problems.into_iter().map(|p| format!("{label}: {p}")));
             }
-            Err(e) => summary.problems.push(format!("{label}: {e:#}")),
+            Err(e) => {
+                failed_archives.lock().unwrap().insert(job.archive.name());
+                let msg = format!("{e:#}");
+                record_failure(summary, opts, job, cfg, &label, msg.clone());
+                summary.problems.push(format!("{label}: {msg}"));
+            }
+        }
+        if let Some(n) = remaining_archives.lock().unwrap().get_mut(&job.archive.name()) {
+            *n = n.saturating_sub(1);
         }
     }
 }
@@ -486,7 +707,7 @@ fn next_job(
             }
             // Why a job started late, when it was held back as memory-heavy (waiting for a free
             // worker is the normal case and not logged).
-            let waited = since.map_or(0.0, |t| t.elapsed().as_secs_f64());
+            let waited = since.map_or(0.0, |t| opts.pause.active_secs_since(t));
             if waited >= 1.0 {
                 let mut reasons = Vec::new();
                 if why & WAIT_HEAVY_HERE != 0 {
@@ -960,6 +1181,9 @@ impl<R: Read> Read for Counting<R> {
 }
 
 fn run_block(archive: &Archive, block: &DataBlock, cfg: &Config, opts: &Options, id: usize, sink: &Sink) -> Result<BlockResult> {
+    if !opts.pause.wait_while_paused_cancelled(&opts.cancel) {
+        bail!("cancelled");
+    }
     let stages = cfg.resolve(&block.method)?;
     let mut f = File::open(&archive.path).with_context(|| format!("open {}", archive.path.display()))?;
     f.seek(SeekFrom::Start(block.pos)).with_context(|| format!("seek in {}", archive.path.display()))?;
@@ -971,8 +1195,19 @@ fn run_block(archive: &Archive, block: &DataBlock, cfg: &Config, opts: &Options,
         sink: sink.clone(),
     });
 
-    let reg = Registry::default();
-    let ctx = Ctx { temp_dir: opts.temp_dir.clone(), host_dir: opts.host_dir.clone(), tune: opts.tune, reg: reg.clone(), readahead: true };
+    let mut reg = Registry::default();
+    reg.pause = opts.pause.clone();
+    reg.cancel = opts.cancel.clone();
+    let ctx = Ctx {
+        temp_dir: opts.temp_dir.clone(),
+        host_dir: opts.host_dir.clone(),
+        tune: opts.tune,
+        reg: reg.clone(),
+        program_dirs: cfg.program_dirs(),
+        readahead: true,
+        pause: opts.pause.clone(),
+        cancel: opts.cancel.clone(),
+    };
     let output = stage::build(&stages, input, Some(block.origsize), &ctx).with_context(|| format!("start the decoders for {}", block.method))?;
     let produced = Arc::new(AtomicU64::new(0));
     let output: Stream = Box::new(CountOut { inner: output, n: produced.clone(), id, sink: sink.clone(), reported: 0 });
@@ -982,8 +1217,8 @@ fn run_block(archive: &Archive, block: &DataBlock, cfg: &Config, opts: &Options,
     let done = Arc::new(AtomicBool::new(false));
     let stalled = Arc::new(AtomicBool::new(false));
     let watchdog = {
-        let (done, stalled, produced, consumed, reg, cancel) =
-            (done.clone(), stalled.clone(), produced.clone(), consumed.clone(), reg.clone(), opts.cancel.clone());
+        let (done, stalled, produced, consumed, reg, cancel, pause) =
+            (done.clone(), stalled.clone(), produced.clone(), consumed.clone(), reg.clone(), opts.cancel.clone(), opts.pause.clone());
         let limit = (opts.stall_timeout > 0).then(|| Duration::from_secs(opts.stall_timeout));
         std::thread::spawn(move || {
             let mut last = (u64::MAX, u64::MAX);
@@ -997,7 +1232,7 @@ fn run_block(archive: &Archive, block: &DataBlock, cfg: &Config, opts: &Options,
                 if now != last {
                     last = now;
                     since = Instant::now();
-                } else if limit.is_some_and(|l| since.elapsed() > l) {
+                } else if limit.is_some_and(|l| !pause.is_paused() && pause.active_elapsed_since(since) > l) {
                     stalled.store(true, Ordering::Relaxed);
                     reg.stalled.store(true, Ordering::Relaxed);
                     reg.kill_all();
@@ -1060,11 +1295,26 @@ const READ_AHEAD_MIN: u64 = 16 << 20;
 /// hashing: MD5 runs at one core's speed, and each read made it wait in between (007 First
 /// Light's final check of chunk1.rpkg, 35.8 GB: 45 s at about 795 MB/s on one thread).
 pub fn md5_of_file(path: &Path) -> std::io::Result<[u8; 16]> {
+    md5_of_file_controlled(path, None, None)
+}
+
+fn md5_checkpoint(pause: Option<&crate::pause::Pause>, cancel: Option<&AtomicBool>) -> std::io::Result<()> {
+    if let Some(pause) = pause
+        && !pause.wait_while_paused_checked(|| cancel.is_some_and(|c| c.load(Ordering::Relaxed)))
+    {
+        return Err(std::io::Error::other("cancelled"));
+    }
+    Ok(())
+}
+
+/// `md5_of_file`, waiting while `pause` is paused and failing if `cancel` is set while paused.
+pub fn md5_of_file_controlled(path: &Path, pause: Option<&crate::pause::Pause>, cancel: Option<&AtomicBool>) -> std::io::Result<[u8; 16]> {
     let mut f = File::open(path)?;
     if f.metadata()?.len() < READ_AHEAD_MIN {
         let mut ctx = md5::Context::new();
         let mut buf = vec![0u8; 1 << 20];
         loop {
+            md5_checkpoint(pause, cancel)?;
             let n = f.read(&mut buf)?;
             if n == 0 {
                 return Ok(ctx.finalize().0);
@@ -1083,6 +1333,9 @@ pub fn md5_of_file(path: &Path) -> std::io::Result<[u8; 16]> {
         }
         s.spawn(move || {
             while let Ok(mut buf) = free_rx.recv() {
+                if md5_checkpoint(pause, cancel).is_err() {
+                    return;
+                }
                 let r = read_full(&mut f, &mut buf);
                 let end = !matches!(r, Ok(n) if n > 0);
                 if full_tx.send(r.map(|n| (buf, n))).is_err() || end {
@@ -1092,6 +1345,7 @@ pub fn md5_of_file(path: &Path) -> std::io::Result<[u8; 16]> {
         });
         let mut ctx = md5::Context::new();
         for r in &full_rx {
+            md5_checkpoint(pause, cancel)?;
             let (buf, n) = r?;
             if n == 0 {
                 break;
@@ -1119,7 +1373,7 @@ fn read_full(f: &mut File, buf: &mut [u8]) -> std::io::Result<usize> {
 
 /// Hashes the files of `entries` under `out` that the MD5 list names and that haven't been
 /// checked yet, on a few threads, and records the outcome in the list.
-fn hash_written(list: &Md5List, out: &Path, prefix: &str, entries: &[Entry], cancel: &AtomicBool) {
+fn hash_written(list: &Md5List, out: &Path, prefix: &str, entries: &[Entry], cancel: &AtomicBool, pause: &crate::pause::Pause) {
     let todo: Vec<(&ExpectedMd5, PathBuf)> = entries.iter().filter_map(|e| unchecked(list, out, prefix, e)).collect();
     let next = std::sync::atomic::AtomicUsize::new(0);
     let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 4);
@@ -1127,13 +1381,16 @@ fn hash_written(list: &Md5List, out: &Path, prefix: &str, entries: &[Entry], can
         for _ in 0..threads.min(todo.len()) {
             s.spawn(|| {
                 loop {
+                    if !pause.wait_while_paused_cancelled(cancel) {
+                        return;
+                    }
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     if i >= todo.len() || cancel.load(Ordering::Relaxed) {
                         return;
                     }
                     let (x, path) = &todo[i];
                     // A file that can't be read stays unchecked: the final check reports it.
-                    if let Ok(got) = md5_of_file(path) {
+                    if let Ok(got) = md5_of_file_controlled(path, Some(pause), Some(cancel)) {
                         x.matched.store(got == x.md5, Ordering::Relaxed);
                         x.checked.store(true, Ordering::Relaxed);
                     }
@@ -1154,9 +1411,12 @@ fn unchecked<'a>(list: &'a Md5List, out: &Path, prefix: &str, e: &Entry) -> Opti
 }
 
 /// `hash_written` for one file.
-fn hash_one(list: &Md5List, out: &Path, prefix: &str, e: &Entry) {
+fn hash_one(list: &Md5List, out: &Path, prefix: &str, e: &Entry, cancel: &AtomicBool, pause: &crate::pause::Pause) {
+    if !pause.wait_while_paused_cancelled(cancel) {
+        return;
+    }
     if let Some((x, path)) = unchecked(list, out, prefix, e)
-        && let Ok(got) = md5_of_file(&path)
+        && let Ok(got) = md5_of_file_controlled(&path, Some(pause), Some(cancel))
     {
         x.matched.store(got == x.md5, Ordering::Relaxed);
         x.checked.store(true, Ordering::Relaxed);
@@ -1218,6 +1478,9 @@ fn run_unarc(archive: &Archive, cfg: &Config, opts: &Options, id: usize, sink: &
         }
         Err(_) => (cfg.codec_dir(), dll),
     };
+    if !opts.pause.wait_while_paused_cancelled(&opts.cancel) {
+        bail!("cancelled");
+    }
     let mut cmd = std::process::Command::new(host);
     cmd.arg(&dll).arg(if opts.out_dir.is_some() { "x" } else { "t" }).arg(abs(&archive.path));
     cmd.arg(if opts.overwrite { "-o+" } else { "-o-" });
@@ -1232,6 +1495,7 @@ fn run_unarc(archive: &Archive, cfg: &Config, opts: &Options, id: usize, sink: &
     cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
     stage::apply_child_flags(&mut cmd, opts.tune);
     let child = cmd.spawn().context("start unarc-host-x86.exe")?;
+    opts.pause.after_process_spawn(child.id());
     let job = crate::perf::CpuJob::track(&child);
     if opts.tune {
         crate::perf::tune_child(&child, false);
@@ -1251,7 +1515,7 @@ fn run_unarc(archive: &Archive, cfg: &Config, opts: &Options, id: usize, sink: &
     let stalled = Arc::new(Mutex::new(None::<String>));
     let canceller = {
         let (child, finished, cancel, stalled) = (child.clone(), finished.clone(), opts.cancel.clone(), stalled.clone());
-        let mut stall = crate::guard::StallCheck::new(opts.stall_timeout);
+        let mut stall = crate::guard::StallCheck::with_pause(opts.stall_timeout, opts.pause.clone());
         std::thread::spawn(move || {
             while !finished.load(Ordering::Relaxed) {
                 if cancel.load(Ordering::Relaxed) {
@@ -1286,12 +1550,13 @@ fn run_unarc(archive: &Archive, cfg: &Config, opts: &Options, id: usize, sink: &
                     if let (Some(list), Some(out)) = (&opts.md5, &opts.out_dir)
                         && !opts.cancel.load(Ordering::Relaxed)
                     {
-                        hash_one(list, out, &opts.md5_prefix, &archive.entries[i]);
+                        hash_one(list, out, &opts.md5_prefix, &archive.entries[i], &opts.cancel, &opts.pause);
                     }
                     p.file_done(i);
                 }
             });
         }
+        let stdout = crate::pause::PauseRead::new(stdout, opts.pause.clone(), opts.cancel.clone());
         for line in BufReader::new(stdout).lines() {
             let Ok(line) = line else { break };
             if let Some(mb) = line.strip_prefix("write ").and_then(|v| v.trim().parse::<u64>().ok()) {
@@ -1328,7 +1593,7 @@ fn run_unarc(archive: &Archive, cfg: &Config, opts: &Options, id: usize, sink: &
     finished.store(true, Ordering::Relaxed);
     let _ = canceller.join();
     let errors = err_thread.join().unwrap_or_default();
-    let wall = started.elapsed().as_secs_f64();
+    let wall = opts.pause.active_secs_since(started);
     let cpu = job.as_ref().and_then(|j| j.cpu_seconds()).or_else(|| crate::perf::cpu_seconds(&child.lock().unwrap()));
     if opts.cancel.load(Ordering::Relaxed) {
         bail!("cancelled");
@@ -1348,7 +1613,7 @@ fn run_unarc(archive: &Archive, cfg: &Config, opts: &Options, id: usize, sink: &
     // unarc.dll wrote these files itself, so they weren't hashed on the way to disk: check the
     // listed ones now, while other archives are still decoding, instead of in a pass at the end.
     if let (Some(list), Some(out)) = (&opts.md5, &opts.out_dir) {
-        hash_written(list, out, &opts.md5_prefix, &archive.entries, &opts.cancel);
+        hash_written(list, out, &opts.md5_prefix, &archive.entries, &opts.cancel, &opts.pause);
     }
     let files = if archive.unlisted.is_some() { unarc_file_count(&named, opts.out_dir.as_deref()) } else { archive.entries.iter().filter(|e| !e.is_dir).count() as u64 };
     let codecs = vec![CodecCpu { label: "unarc.dll".into(), cpu_secs: cpu, wall_secs: wall }];
@@ -1481,6 +1746,9 @@ fn split_with(mut stream: Stream, entries: &[Entry], first: usize, opts: &Option
     let Some(out_dir) = &opts.out_dir else {
         let mut buf = vec![0u8; CHUNK];
         for e in entries.iter().filter(|e| !e.is_dir) {
+            if !opts.pause.wait_while_paused_cancelled(&opts.cancel) {
+                bail!("cancelled");
+            }
             let mut h = checksum.hasher();
             let expected = expected_md5(opts, &e.path);
             let mut m = expected.map(|_| md5::Context::new());
@@ -1520,8 +1788,13 @@ fn split_with(mut stream: Stream, entries: &[Entry], first: usize, opts: &Option
             let res_tx = res_tx.clone();
             let ok_counter = ok_counter.clone();
             let overwrite = opts.overwrite;
+            let pause = opts.pause.clone();
+            let cancel = opts.cancel.clone();
             s.spawn(move || {
                 while let Ok(job) = job_rx.recv() {
+                    if !pause.wait_while_paused_cancelled(&cancel) {
+                        break;
+                    }
                     match write_file(&job, overwrite, checksum, expected_md5(opts, &job.rel), pool) {
                         Ok(()) => {
                             ok_counter.fetch_add(1, Ordering::Relaxed);
@@ -1881,12 +2154,15 @@ mod tests {
             host_dir: std::env::temp_dir(),
             stall_timeout: 0,
             cancel: Arc::new(AtomicBool::new(false)),
+            pause: Default::default(),
             heavy_jobs: 0,
             done_dir: None,
             md5: None,
             md5_prefix: String::new(),
             first_job_started: None,
             publish: None,
+            only_block: None,
+            failed_tasks: None,
         }
     }
 

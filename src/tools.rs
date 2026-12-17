@@ -1266,6 +1266,7 @@ fn extract_as_the_cli(cfg: &Path, out: &Path, jobs: usize, archive: &Path) -> Re
     let archive = crate::format::Archive::open(archive).with_context(|| format!("reading {}", archive.display()))?;
     crate::perf::tune_self();
     let opts = crate::extract::Options {
+        pause: Default::default(),
         out_dir: Some(out.to_path_buf()),
         jobs,
         writers: 8,
@@ -1282,6 +1283,8 @@ fn extract_as_the_cli(cfg: &Path, out: &Path, jobs: usize, archive: &Path) -> Re
         md5_prefix: String::new(),
         first_job_started: None,
         publish: None,
+        only_block: None,
+        failed_tasks: None,
     };
     let started = std::time::Instant::now();
     let (sink, term) = crate::progress::terminal();

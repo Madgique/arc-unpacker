@@ -3,17 +3,19 @@
 #![windows_subsystem = "windows"]
 
 use arc_unpack::events::{Event, Level, Sink};
-use arc_unpack::extract::human;
+use arc_unpack::extract::{FailedTask, Summary, human};
 use arc_unpack::inno::Setup;
 use arc_unpack::install::{self, InstallOptions, InstallReport, Scan};
 use arc_unpack::pascal::Script;
+use arc_unpack::pause::Pause;
+use arc_unpack::perf::Priority;
 use arc_unpack::setup_script::{self as ss, Choice};
 use crossbeam_channel::{Receiver, unbounded};
 use eframe::egui::{self, Color32, RichText};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 // White on black with one accent (docs/logo.svg).
@@ -564,21 +566,31 @@ struct Progress {
     log: Vec<(Level, String)>,
     /// (time, bytes done) over the last few seconds, for a steady speed readout.
     samples: std::collections::VecDeque<(Instant, u64)>,
+    /// Last speed readout, held while paused so the display freezes instead of going blank.
+    last_speed: Option<f64>,
 }
 
 impl Progress {
-    /// Bytes per second over the last ~4 seconds.
-    fn speed(&mut self, done: u64) -> Option<f64> {
+    /// Bytes per second over the last ~4 seconds of active time. While paused the previous
+    /// readout is returned unchanged.
+    fn speed(&mut self, done: u64, pause: &Pause) -> Option<f64> {
+        if pause.is_paused() {
+            return self.last_speed;
+        }
         let now = Instant::now();
         if self.samples.back().is_none_or(|(t, _)| now.duration_since(*t) >= Duration::from_millis(250)) {
             self.samples.push_back((now, done));
         }
-        while self.samples.len() > 2 && self.samples.front().is_some_and(|(t, _)| now.duration_since(*t) > Duration::from_secs(4)) {
+        while self.samples.len() > 2 && self.samples.front().is_some_and(|(t, _)| pause.active_between(*t, now) > Duration::from_secs(4)) {
             self.samples.pop_front();
         }
         let (t0, d0) = *self.samples.front()?;
-        let secs = now.duration_since(t0).as_secs_f64();
-        (secs >= 1.0).then(|| done.saturating_sub(d0) as f64 / secs)
+        let secs = pause.active_between(t0, now).as_secs_f64();
+        let speed = (secs >= 1.0).then(|| done.saturating_sub(d0) as f64 / secs);
+        if speed.is_some() {
+            self.last_speed = speed;
+        }
+        speed
     }
 }
 
@@ -587,7 +599,27 @@ struct Running {
     result: Receiver<anyhow::Result<InstallReport>>,
     cancel: Arc<AtomicBool>,
     skip_verify: Arc<AtomicBool>,
+    pause: Pause,
+    /// Failed extraction tasks (with full context) accumulated during this run.
+    failures: Arc<Mutex<Vec<FailedTask>>>,
     started: Instant,
+}
+
+#[derive(Default)]
+struct RetryReport {
+    succeeded: Vec<String>,
+    summary: Summary,
+    failed: Vec<FailedTask>,
+}
+
+/// Background manual retry of failed extraction tasks.
+struct RetryState {
+    events: Receiver<Event>,
+    result: Receiver<anyhow::Result<RetryReport>>,
+    cancel: Arc<AtomicBool>,
+    pause: Pause,
+    started: Instant,
+    total: usize,
 }
 
 enum Outcome {
@@ -618,6 +650,14 @@ struct App {
     limit_ram: bool,
     /// The limit to use when `limit_ram` is ticked, in GB.
     ram_limit_gb: u32,
+    /// Skip archives listed as completed and MD5-validated in the target's state file.
+    resume: bool,
+    /// Blocks decoded at the same time.
+    jobs: usize,
+    /// Archives extracted/checked at the same time (0 = no extra limit).
+    max_archives: usize,
+    /// Windows priority for arc-unpack and all its children (None = default tuned policy).
+    priority: Option<Priority>,
     skip_check: bool,
     /// Only these archives (comma-separated names); empty = all. See `--archives`.
     only_archives: String,
@@ -627,6 +667,9 @@ struct App {
     install_runtimes: bool,
     progress: Progress,
     running: Option<Running>,
+    /// Failed tasks from the last run, kept for individual or "Retry all" commands.
+    failed_tasks: Vec<FailedTask>,
+    retrying: Option<RetryState>,
     outcome: Option<Outcome>,
     /// "Create a desktop shortcut" and "Create a Start menu entry" (made once the install
     /// succeeded), and whether the desktop one was asked for in the install that ran.
@@ -679,6 +722,10 @@ impl App {
             check_started: Instant::now(),
             limit_ram: flags.ram_limit.is_some(),
             ram_limit_gb: flags.ram_limit.map_or_else(default_ram_limit_gb, |gb| gb.clamp(2, physical_ram_gb())),
+            resume: true,
+            jobs: 3,
+            max_archives: 0,
+            priority: None,
             skip_check: false,
             only_archives: String::new(),
             cache_dir: String::new(),
@@ -686,6 +733,8 @@ impl App {
             install_runtimes: true,
             progress: Progress::default(),
             running: None,
+            failed_tasks: Vec::new(),
+            retrying: None,
             outcome: None,
             create_shortcut: true,
             start_menu: true,
@@ -808,10 +857,15 @@ impl App {
     }
 
     fn start(&mut self, ctx: &egui::Context) {
+        if self.retrying.is_some() {
+            return;
+        }
         let (etx, erx) = unbounded::<Event>();
         let (rtx, rrx) = unbounded();
         let cancel = Arc::new(AtomicBool::new(false));
         let skip_verify = Arc::new(AtomicBool::new(false));
+        let pause = Pause::new();
+        let failures = Arc::new(Mutex::new(Vec::<FailedTask>::new()));
         let repaint = ctx.clone();
         let sink: Sink = Arc::new(move |e| {
             let _ = etx.send(e);
@@ -826,20 +880,25 @@ impl App {
             let t = self.cache_dir.trim();
             if t.is_empty() { install::default_cache_dir() } else { PathBuf::from(t) }
         };
+        arc_unpack::perf::set_priority(self.priority);
         let opts = InstallOptions {
             repack_dir: PathBuf::from(self.repack.trim()),
             target_dir: PathBuf::from(self.target.trim()),
             cache_dir: cache,
             config: None,
             verify_md5: !self.skip_check,
-            jobs: 3,
+            jobs: self.jobs.clamp(1, 64),
             heavy_jobs: if self.limit_ram { 1 } else { 2 },
             writers: 8,
+            max_archives: self.max_archives,
+            priority: self.priority,
+            cpu_affinity: None,
             overwrite: true,
             stall_timeout: 600,
             tune: true,
             host_dir: std::env::current_exe().ok().and_then(|p| p.parent().map(PathBuf::from)).unwrap_or_default(),
             cancel: cancel.clone(),
+            pause: pause.clone(),
             skip_verify: skip_verify.clone(),
             dry_run: false,
             script,
@@ -850,6 +909,8 @@ impl App {
             desktop_shortcut: self.create_shortcut && self.adding.is_none(),
             start_menu: self.start_menu && self.adding.is_none(),
             only_archives: install::parse_archive_names(&self.only_archives),
+            resume: self.resume,
+            failed_tasks: failures.clone(),
         };
         self.desktop_asked = opts.desktop_shortcut;
         let done_ctx = ctx.clone();
@@ -860,8 +921,9 @@ impl App {
         });
         self.progress = Progress::default();
         self.outcome = None;
+        self.failed_tasks.clear();
         self.shortcut_result = None;
-        self.running = Some(Running { events: erx, result: rrx, cancel, skip_verify, started: Instant::now() });
+        self.running = Some(Running { events: erx, result: rrx, cancel, skip_verify, pause, failures, started: Instant::now() });
     }
 
     fn pump(&mut self) {
@@ -877,6 +939,7 @@ impl App {
                     p.total_fixed = false;
                     p.total_out = 0;
                     p.samples.clear();
+                    p.last_speed = None;
                     p.step = None;
                     p.steps.clear();
                 }
@@ -907,7 +970,13 @@ impl App {
                         j.done = done.max(j.done);
                     }
                 }
-                Event::JobFinished { id, secs, error, .. } => {
+                Event::JobFinished { id, label, secs, error, .. } => {
+                    if let Some(err) = &error {
+                        for (i, line) in err.lines().enumerate() {
+                            let text = if i == 0 { format!("{label}: FAILED: {line}") } else { format!("  {line}") };
+                            p.log.push((Level::Error, text));
+                        }
+                    }
                     if let Some(j) = p.jobs.get_mut(&id) {
                         j.done = j.total;
                         j.out_done = j.out_total;
@@ -926,12 +995,130 @@ impl App {
             }
         }
         if let Ok(r) = run.result.try_recv() {
-            let secs = run.started.elapsed().as_secs_f64();
+            let secs = run.pause.active_secs_since(run.started);
+            self.failed_tasks = std::mem::take(&mut *run.failures.lock().unwrap());
+            match &r {
+                Ok(report) => {
+                    for problem in &report.summary.problems {
+                        if !self.progress.log.iter().any(|(_, t)| t.contains(problem.as_str())) {
+                            self.progress.log.push((Level::Error, format!("problem: {problem}")));
+                        }
+                    }
+                }
+                Err(e) => self.progress.log.push((Level::Error, format!("install failed: {e:#}"))),
+            }
             self.outcome = Some(match r {
                 Ok(report) => Outcome::Done { report, secs },
                 Err(e) => Outcome::Failed(format!("{e:#}")),
             });
             self.running = None;
+        }
+    }
+
+    /// Starts retrying one failed task (`Some(index)`) or every failed task (`None`) on a
+    /// background thread, cleaning each task's partial files first inside `FailedTask::retry`.
+    fn start_retry(&mut self, ctx: &egui::Context, which: Option<usize>) {
+        if self.running.is_some() || self.retrying.is_some() {
+            return;
+        }
+        let tasks: Vec<FailedTask> = match which {
+            Some(i) if i < self.failed_tasks.len() => vec![self.failed_tasks.remove(i)],
+            Some(_) => return,
+            None => std::mem::take(&mut self.failed_tasks),
+        };
+        if tasks.is_empty() {
+            return;
+        }
+        let total = tasks.len();
+        let (etx, erx) = unbounded::<Event>();
+        let (rtx, rrx) = unbounded();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let pause = Pause::new();
+        let (cancel_thread, pause_thread) = (cancel.clone(), pause.clone());
+        let repaint = ctx.clone();
+        let sink: Sink = Arc::new(move |e| {
+            let _ = etx.send(e);
+            repaint.request_repaint();
+        });
+        let done_ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let mut report = RetryReport::default();
+            let mut left = tasks.into_iter();
+            while let Some(mut task) = left.next() {
+                if cancel_thread.load(Ordering::Relaxed) {
+                    task.error = "cancelled".into();
+                    report.failed.push(task);
+                    report.failed.extend(left);
+                    break;
+                }
+                match task.retry_with_control(&sink, cancel_thread.clone(), pause_thread.clone()) {
+                    Ok(s) if s.cancelled || !s.problems.is_empty() => {
+                        task.error = if s.cancelled { "cancelled".into() } else { s.problems.join("; ") };
+                        report.failed.push(task);
+                    }
+                    Ok(s) => {
+                        report.succeeded.push(task.label.clone());
+                        let dst = &mut report.summary;
+                        dst.files_ok += s.files_ok;
+                        dst.files_unverified += s.files_unverified;
+                        dst.bytes += s.bytes;
+                        dst.skipped += s.skipped;
+                        dst.notes.extend(s.notes);
+                        dst.completed_archives.extend(s.completed_archives);
+                    }
+                    Err(e) => {
+                        task.error = format!("{e:#}");
+                        report.failed.push(task);
+                    }
+                }
+            }
+            let _ = rtx.send(Ok(report));
+            done_ctx.request_repaint();
+        });
+        self.progress.log.push((Level::Info, format!("retrying {} failed task(s)…", total)));
+        self.retrying = Some(RetryState { events: erx, result: rrx, cancel, pause, started: Instant::now(), total });
+    }
+
+    fn pump_retry(&mut self) {
+        let Some(rt) = &self.retrying else { return };
+        let mut messages = Vec::new();
+        while let Ok(e) = rt.events.try_recv() {
+            match e {
+                Event::Message { level, text } => messages.push((level, text)),
+                Event::JobFinished { label, error: Some(err), .. } => {
+                    messages.push((Level::Error, format!("{label}: FAILED: {}", err.lines().next().unwrap_or(""))));
+                }
+                _ => {}
+            }
+        }
+        self.progress.log.extend(messages);
+        if let Ok(result) = rt.result.try_recv() {
+            let secs = rt.pause.active_elapsed_since(rt.started).as_secs_f64();
+            let total = rt.total;
+            self.retrying = None;
+            match result {
+                Ok(report) => {
+                    let succeeded = report.succeeded.len();
+                    self.failed_tasks.extend(report.failed);
+                    if let Some(Outcome::Done { report: out, secs: outcome_secs }) = &mut self.outcome {
+                        *outcome_secs += secs;
+                        for label in &report.succeeded {
+                            let prefix = format!("{label}:");
+                            out.summary.problems.retain(|p| !p.starts_with(&prefix) && p != label);
+                        }
+                        out.summary.files_ok += report.summary.files_ok;
+                        out.summary.files_unverified += report.summary.files_unverified;
+                        out.summary.bytes += report.summary.bytes;
+                        out.summary.skipped += report.summary.skipped;
+                        out.summary.notes.extend(report.summary.notes);
+                        out.summary.completed_archives.extend(report.summary.completed_archives);
+                    }
+                    let failed = self.failed_tasks.len();
+                    let tail = if failed > 0 { format!(", {failed} still failed") } else { String::new() };
+                    self.progress.log.push((Level::Info, format!("retried {total} failed task(s) in {:.0}s: {succeeded} succeeded{tail}", secs)));
+                }
+                Err(e) => self.progress.log.push((Level::Error, format!("retry failed: {e:#}"))),
+            }
         }
     }
 
@@ -1137,17 +1324,40 @@ struct ProgressView {
     left: Option<f64>,
     elapsed: f64,
     cancelled: bool,
+    paused: bool,
 }
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        let pause_key = ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.command && (i.key_pressed(egui::Key::Space) || i.key_pressed(egui::Key::P)));
+        if !self.confirm_close && pause_key {
+            if let Some(r) = &self.running
+                && !r.cancel.load(Ordering::Relaxed)
+            {
+                r.pause.toggle();
+            } else if let Some(rt) = &self.retrying
+                && !rt.cancel.load(Ordering::Relaxed)
+            {
+                rt.pause.toggle();
+            }
+        }
+        let retry_key = self.running.is_none()
+            && self.retrying.is_none()
+            && !self.failed_tasks.is_empty()
+            && !self.confirm_close
+            && !ctx.egui_wants_keyboard_input()
+            && ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.command && i.key_pressed(egui::Key::R));
+        if retry_key {
+            self.start_retry(&ctx, None);
+        }
         self.pump();
+        self.pump_retry();
         self.take_dropped(&ctx);
         self.analyze_if_needed(&ctx);
         self.poll_background(&ctx);
         self.sample_system();
-        if self.running.is_some() || self.analyzing.is_some() || self.checking.is_some() {
+        if self.running.is_some() || self.retrying.is_some() || self.analyzing.is_some() || self.checking.is_some() {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
         let busy = self.running.is_some();
@@ -1252,7 +1462,10 @@ impl App {
         }
         // The column's label, with the log behind a toggle on its right.
         let label = if busy {
-            self.progress_view().sub
+            let v = self.progress_view();
+            if v.paused && !v.cancelled { format!("{} · PAUSED", v.sub) } else { v.sub }
+        } else if self.retrying.is_some() {
+            "RETRYING FAILED TASKS…".into()
         } else if self.outcome.is_some() {
             match &self.outcome {
                 Some(Outcome::Done { report, .. }) if report.summary.cancelled => "INSTALL STOPPED".into(),
@@ -1428,6 +1641,7 @@ impl App {
     /// where the list keeps to.
     fn job_rows(&mut self, ui: &mut egui::Ui) {
         use egui::pos2;
+        let pause = self.running.as_ref().map(|r| r.pause.clone()).unwrap_or_default();
         let p = &self.progress;
         let width = ui.available_width();
         // A run of finished steps with the same label (Far Cry 4's hundreds of precomp.exe runs,
@@ -1454,7 +1668,7 @@ impl App {
             let time = match st.secs {
                 _ if st.failed => "FAILED".to_string(),
                 Some(_) => duration(group.iter().filter_map(|s| s.secs).sum()).to_uppercase(),
-                None => clock(st.started.elapsed().as_secs_f64()),
+                None => clock(pause.active_elapsed_since(st.started).as_secs_f64()),
             };
             let text = if group.len() > 1 { format!("{} · {} STEPS", st.label, group.len()) } else { st.label.clone() };
             let number = one_line(ui, cd(format!("{:02}", st.index), 20.0).color(number_ink), 44.0);
@@ -1488,7 +1702,7 @@ impl App {
         let inset = if stepped { 48.0 } else { 0.0 };
         for j in p.jobs.values().filter(|j| j.finished.is_none()) {
             let (d, t) = if j.out_total > 0 && j.out_done > 0 { (j.out_done, j.out_total) } else { (j.done, j.total) };
-            let rate = d as f64 / j.started.elapsed().as_secs_f64().max(0.1);
+            let rate = d as f64 / pause.active_elapsed_since(j.started).as_secs_f64().max(0.1);
             let name = one_line(ui, cd(j.label.to_uppercase(), 21.0).color(INK), width - inset - 120.0);
             let speed = one_line(ui, cd(format!("{}/S", human(rate as u64)).to_uppercase(), 18.0).color(INK_DIM), 120.0);
             let frac = d as f32 / t.max(1) as f32;
@@ -1551,6 +1765,30 @@ impl App {
         }
         for (key, value, color) in rows {
             Self::kv_row(ui, &key, egui::WidgetText::from(cd(value, 19.0).color(color)), 35.0);
+        }
+        if !self.failed_tasks.is_empty() {
+            ui.add_space(8.0);
+            let retrying = self.retrying.is_some();
+            let tasks: Vec<(String, String)> = self.failed_tasks.iter().map(|t| (t.label.clone(), t.error.clone())).collect();
+            let mut clicked = None;
+            for (i, (label, error)) in tasks.into_iter().enumerate() {
+                let left = one_line(ui, cd(format!("{}: {}", label, error), 17.0).color(if retrying { INK_DIM } else { BAD }), ui.available_width() - 72.0);
+                let action = if retrying { "WAIT" } else { "RETRY" };
+                let right = one_line(ui, cd(action, 16.0).color(if retrying { INK_DIM } else { ACCENT }), 64.0);
+                let resp = Self::row(ui, 35.0, if retrying { egui::Sense::hover() } else { egui::Sense::click() }, |p, r, _| {
+                    let y = r.center().y;
+                    p.galley(egui::pos2(r.left(), y - left.size().y / 2.0), left.clone(), BAD);
+                    p.galley(egui::pos2(r.right() - right.size().x, y - right.size().y / 2.0), right.clone(), ACCENT);
+                });
+                let resp = if retrying { resp } else { resp.on_hover_text("Remove this task's partial files and retry it").on_hover_cursor(egui::CursorIcon::PointingHand) };
+                if resp.clicked() && !retrying {
+                    clicked = Some(i);
+                }
+            }
+            if let Some(i) = clicked {
+                let ctx = ui.ctx().clone();
+                self.start_retry(&ctx, Some(i));
+            }
         }
     }
 
@@ -1615,7 +1853,14 @@ impl App {
     fn status_row(&mut self, ui: &mut egui::Ui, area: egui::Rect, ready: &Readiness, busy: bool) {
         use egui::{Rect, pos2, vec2};
         let (color, text) = if busy {
-            (INK_DIM, format!("CPU {:.0}% · RAM {} OF {}", self.cpu * 100.0, human(self.ram.0), human(self.ram.1)))
+            let paused = self.running.as_ref().is_some_and(|r| r.pause.is_paused() && !r.cancel.load(Ordering::Relaxed));
+            if paused {
+                (WARN, format!("PAUSED · CPU {:.0}% · RAM {} OF {}", self.cpu * 100.0, human(self.ram.0), human(self.ram.1)))
+            } else {
+                (INK_DIM, format!("CPU {:.0}% · RAM {} OF {}", self.cpu * 100.0, human(self.ram.0), human(self.ram.1)))
+            }
+        } else if let Some(rt) = &self.retrying {
+            (ACCENT, format!("RETRYING {} FAILED TASK(S) · {}", rt.total, clock(rt.pause.active_elapsed_since(rt.started).as_secs_f64())))
         } else if let Some(o) = &self.outcome {
             match o {
                 Outcome::Done { report, secs } if report.summary.problems.is_empty() && !report.summary.cancelled => {
@@ -1724,9 +1969,33 @@ impl App {
                     if ui.add(egui::Label::new(cd("STOP INSTALLING", 17.0).color(INK_DIM)).sense(egui::Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                         r.cancel.store(true, Ordering::Relaxed);
                     }
+                    ui.add_space(22.0);
+                    let (label, color) = if v.paused { ("RESUME (SPACE)", WARN) } else { ("PAUSE (SPACE)", ACCENT) };
+                    if ui
+                        .add(egui::Label::new(cd(label, 17.0).color(color)).sense(egui::Sense::click()))
+                        .on_hover_text("Press P or Space to pause or resume")
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        r.pause.toggle();
+                    }
                 });
             }
             return;
+        }
+        if !self.failed_tasks.is_empty() && self.retrying.is_none() {
+            let at = Rect::from_min_max(pos2(area.left(), button.top() - 30.0), pos2(area.right(), button.top() - 4.0));
+            ui.scope_builder(UiBuilder::new().max_rect(at).layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| {
+                let label = format!("RETRY ALL FAILED ({}) (R)", self.failed_tasks.len());
+                if ui
+                    .add(egui::Label::new(cd(label, 17.0).color(ACCENT)).sense(egui::Sense::click()))
+                    .on_hover_text("Clean up and retry every failed extraction task")
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    self.start_retry(ctx, None);
+                }
+            });
         }
         if self.installed() {
             // Done: open the game, or make the desktop shortcut that wasn't asked for.
@@ -1753,7 +2022,9 @@ impl App {
             return;
         }
         if matches!(&self.analysis, Some(Ok(_))) && self.analyzing.is_none() {
-            ui.scope_builder(UiBuilder::new().max_rect(mid), |ui| self.options(ui));
+            ui.scope_builder(UiBuilder::new().max_rect(mid), |ui| {
+                egui::ScrollArea::vertical().id_salt("options").auto_shrink([false, false]).show(ui, |ui| self.options(ui));
+            });
         }
         // INSTALL.
         let resp = ui.allocate_rect(button, if ready.can { egui::Sense::click() } else { egui::Sense::hover() });
@@ -1936,6 +2207,66 @@ impl App {
             "This repack has no MD5 list for its .bin files."
         };
         row(ui, &mut self.skip_check, "Skip archive check", has_list, skip_tip);
+        row(
+            ui,
+            &mut self.resume,
+            "Resume completed archives",
+            true,
+            "Skip .bin archives the destination's .arc-unpack-state.json lists as completed and MD5-validated by an earlier run into this folder.",
+        );
+        let drag_style = |ui: &mut egui::Ui| {
+            ui.style_mut().override_font_id = Some(egui::FontId::new(19.0, cond()));
+            ui.spacing_mut().button_padding.y = 4.0;
+            let w = &mut ui.visuals_mut().widgets;
+            w.inactive.weak_bg_fill = Color32::TRANSPARENT;
+            w.inactive.bg_stroke = egui::Stroke::new(1.0, HAIR);
+            w.inactive.fg_stroke = egui::Stroke::new(1.0, INK);
+        };
+        ui.horizontal(|ui| {
+            let w = 150.0;
+            ui.allocate_ui(vec2(w, 32.0), |ui| {
+                ui.set_width(w);
+                let g = one_line(ui, cd("WORKERS / ARCHIVES", 18.0).color(INK), w);
+                let (rect, _) = ui.allocate_exact_size(vec2(w, 32.0), egui::Sense::hover());
+                ui.painter().galley(pos2(rect.left(), rect.center().y - g.size().y / 2.0), g, INK);
+            });
+            drag_style(ui);
+            let w_tip = "Blocks decoded at the same time. Lower uses less CPU and RAM.";
+            let a_tip = "Archives unpacked or checked at the same time. 0 leaves only the RAM-heavy slot and free-memory limits.";
+            ui.add(egui::DragValue::new(&mut self.jobs).range(1..=64).speed(0.1)).on_hover_text(w_tip);
+            ui.label(cd("/", 20.0).color(INK_DIM));
+            ui.add(egui::DragValue::new(&mut self.max_archives).range(0..=64).speed(0.1)).on_hover_text(a_tip);
+            ui.label(cd("0 = AUTO", 15.0).color(INK_DIM)).on_hover_text(a_tip);
+        });
+        ui.horizontal(|ui| {
+            let w = 150.0;
+            ui.allocate_ui(vec2(w, 32.0), |ui| {
+                ui.set_width(w);
+                let g = one_line(ui, cd("PRIORITY", 18.0).color(INK), w);
+                let (rect, _) = ui.allocate_exact_size(vec2(w, 32.0), egui::Sense::hover());
+                ui.painter().galley(pos2(rect.left(), rect.center().y - g.size().y / 2.0), g, INK);
+            });
+            let choices: [(&str, Option<Priority>); 4] =
+                [("AUTO", None), ("NORMAL", Some(Priority::Normal)), ("BELOW", Some(Priority::BelowNormal)), ("IDLE", Some(Priority::Idle))];
+            for (label, value) in choices {
+                let selected = self.priority == value;
+                let text = cd(label, 15.0).color(if selected { ON_GREEN } else { INK });
+                let resp = ui.add(
+                    egui::Button::new(text)
+                        .fill(if selected { ACCENT } else { SURFACE })
+                        .stroke(egui::Stroke::new(1.0, if selected { ACCENT } else { HAIR }))
+                        .corner_radius(3),
+                );
+                let resp = if value.is_none() {
+                    resp.on_hover_text("Keep the tuned policy: normal arc-unpack, above-normal codecs when tuning is on")
+                } else {
+                    resp.on_hover_text("Run arc-unpack and every child it starts at this Windows priority class")
+                };
+                if resp.clicked() {
+                    self.priority = value;
+                }
+            }
+        });
         ui.add_space(6.0);
         let option_field = |ui: &mut egui::Ui, label: &str, value: &mut String, hint: &str, tip: &str| {
             let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), egui::Sense::hover());
@@ -1975,6 +2306,9 @@ impl App {
     /// Pre-flight: are the needed files here, and does it fit?
     fn readiness(&mut self) -> Readiness {
         let mut r = Readiness { can: false, adding: false, problem: None, dim: false };
+        if self.retrying.is_some() {
+            return r;
+        }
         let Some(Ok(_)) = &self.analysis else { return r };
         let free = self.free_space();
         r.dim = self.checking.is_some() && self.check_started.elapsed() > Duration::from_millis(150);
@@ -2021,6 +2355,8 @@ impl App {
     /// The install's progress: measured in decoded output when it's known (decoders may read
     /// all their input first); otherwise in compressed input.
     fn progress_view(&mut self) -> ProgressView {
+        let pause = self.running.as_ref().map(|r| r.pause.clone()).unwrap_or_default();
+        let paused = pause.is_paused();
         let p = &self.progress;
         let out_done: u64 = p.jobs.values().map(|j| j.out_done.min(j.out_total.max(j.out_done))).sum();
         let by_output = p.total_out > 0 || p.jobs.values().any(|j| j.out_done > 0);
@@ -2031,10 +2367,10 @@ impl App {
             let (d, t) = p.jobs.values().fold((0u64, 0u64), |(d, t), j| (d + j.done.min(j.total), t + j.total));
             (d, if p.total_fixed { p.total } else { t.max(p.total) })
         };
-        let speed = self.progress.speed(done).filter(|b| *b > 0.0);
+        let speed = self.progress.speed(done, &pause).filter(|b| *b > 0.0);
         let p = &self.progress;
         let frac = (done as f64 / total.max(1) as f64).min(0.995);
-        let elapsed = p.phase_started.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0);
+        let elapsed = p.phase_started.map(|t| pause.active_elapsed_since(t).as_secs_f64()).unwrap_or(0.0);
         let cancelled = self.running.as_ref().is_some_and(|r| r.cancel.load(Ordering::Relaxed));
         let (title, sub) = match p.phase.as_str() {
             _ if cancelled => ("Stopping…".to_string(), "STOPPING…".to_string()),
@@ -2049,6 +2385,6 @@ impl App {
         // Projected from the bytes unpacked so far: once they're (nearly) all out, what's left is
         // the repack's own tools, which give no measure, so it says nothing rather than "0:02".
         let left = (frac > 0.02 && frac < 0.98 && elapsed > 5.0 && !p.jobs.is_empty()).then(|| elapsed * (1.0 - frac) / frac);
-        ProgressView { title, sub, frac, show_bar: !p.jobs.is_empty() || p.total_fixed, speed, left, elapsed, cancelled }
+        ProgressView { title, sub, frac, show_bar: !p.jobs.is_empty() || p.total_fixed, speed, left, elapsed, cancelled, paused }
     }
 }
