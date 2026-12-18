@@ -89,6 +89,8 @@ pub struct InstallOptions {
     /// Use this codecs.toml instead of preparing codecs from setup.exe.
     pub config: Option<PathBuf>,
     pub verify_md5: bool,
+    /// Check installed files against the repack's MD5 list after installing ("Checking files").
+    pub verify_files: bool,
     pub jobs: usize,
     pub heavy_jobs: usize,
     pub writers: usize,
@@ -492,6 +494,7 @@ fn install_game(opts: &InstallOptions, sink: &Sink) -> Result<InstallReport> {
     }
     let mut files_md5 = 0;
     if !summary.cancelled
+        && opts.verify_files
         && let Some(list) = &md5
     {
         sink(Event::Phase { name: "Checking files".into() });
@@ -906,6 +909,7 @@ fn run_scripted(
     }
     let mut files_md5 = 0;
     if !summary.cancelled
+        && opts.verify_files
         && let Some(list) = &md5
     {
         sink(Event::Phase { name: "Checking files".into() });

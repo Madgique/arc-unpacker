@@ -412,6 +412,9 @@ struct InstallArgs {
     /// Skip checking the archives against the repack's MD5 list.
     #[arg(long)]
     no_verify: bool,
+    /// Skip checking the installed files against the repack's MD5 list after installing.
+    #[arg(long, alias = "skip-files-check", alias = "skip-checking-files")]
+    skip_file_check: bool,
     /// Jobs running at once (light ones fill in around heavy ones).
     #[arg(short, long, default_value_t = 3, alias = "workers", alias = "max-workers", alias = "max-concurrent-workers")]
     jobs: usize,
@@ -578,6 +581,7 @@ fn install(a: InstallArgs) -> Result<()> {
         cache_dir: a.cache_dir.map(|c| abs(&c)).unwrap_or_else(arc_unpack::install::default_cache_dir),
         config: a.config.map(|c| abs(&c)),
         verify_md5: !a.no_verify,
+        verify_files: !a.skip_file_check,
         jobs: a.jobs,
         heavy_jobs: if a.memory_limit.is_some() { 1 } else { a.heavy_jobs },
         writers: a.writers,

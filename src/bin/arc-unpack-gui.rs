@@ -683,6 +683,8 @@ struct App {
     /// Windows priority for arc-unpack and all its children (None = default tuned policy).
     priority: Option<Priority>,
     skip_check: bool,
+    /// Skip the installed-file MD5 check ("Checking files") after installing.
+    skip_file_check: bool,
     /// Only these archives (comma-separated names); empty = all. See `--archives`.
     only_archives: String,
     /// Optional `--cache-dir` (codec temp folder); empty = `%LOCALAPPDATA%\arc-unpack`.
@@ -759,6 +761,7 @@ impl App {
             cpu_groups: arc_unpack::perf::cpu_groups(),
             priority: None,
             skip_check: false,
+            skip_file_check: false,
             only_archives: String::new(),
             cache_dir: String::new(),
             // As FitGirl's installer, which ticks DirectX and Visual C++ (only offered when missing).
@@ -951,6 +954,7 @@ impl App {
             cache_dir: cache,
             config: None,
             verify_md5: !self.skip_check,
+            verify_files: !self.skip_file_check,
             jobs: self.jobs.clamp(1, 64),
             heavy_jobs: if self.limit_ram { 1 } else { 2 },
             writers: 8,
@@ -2369,6 +2373,14 @@ impl App {
             "This repack has no MD5 list for its .bin files."
         };
         row(ui, &mut self.skip_check, "Skip archive check", has_list, skip_tip);
+        row(
+            ui,
+            &mut self.skip_file_check,
+            "Skip checking files",
+            true,
+            "Don't check the installed files against the repack's MD5 list after installing (the 'Checking files' phase). \
+             Faster on a huge game; missing or mismatched files won't be reported at the end.",
+        );
         row(
             ui,
             &mut self.resume,
