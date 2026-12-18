@@ -171,52 +171,85 @@ pub fn cpu_count_for_percent(available: usize, pct: usize) -> usize {
     ((available * pct) / 100).clamp(1, available)
 }
 
-/// Picks `count` logical CPUs from `available`: one thread on every physical core first, and
-/// only extra SMT siblings once all physical cores are used.
+/// Picks `count` logical CPUs from `available`: one thread on every physical core first, spread
+/// across the CCDs/dies, and only extra SMT siblings once all physical cores are used.
 pub fn cpu_mask_for_count(available: u64, count: usize) -> u64 {
-    select_cpu_mask(available, count, imp::cpu_core_masks())
+    let groups: Vec<u64> = cpu_groups().into_iter().map(|g| g.mask).collect();
+    select_cpu_mask(available, count, imp::cpu_core_masks(), groups)
 }
 
-fn select_cpu_mask(available: u64, count: usize, cores: Vec<u64>) -> u64 {
+fn select_cpu_mask(available: u64, count: usize, cores: Vec<u64>, groups: Vec<u64>) -> u64 {
     if available == 0 {
         return 0;
     }
     let total = available.count_ones() as usize;
     let count = count.clamp(1, total);
-    let mut masks: Vec<u64> = cores.into_iter().map(|m| m & available).filter(|m| *m != 0).collect();
-    masks.sort_by_key(|m| m.trailing_zeros());
-    masks.dedup();
-    let union = masks.iter().fold(0u64, |a, m| a | m);
-    if union != available {
+    let mut cores: Vec<u64> = cores.into_iter().map(|m| m & available).filter(|m| *m != 0).collect();
+    cores.sort_by_key(|m| m.trailing_zeros());
+    cores.dedup();
+    let cores_union = cores.iter().fold(0u64, |a, m| a | m);
+    if cores_union != available {
         // No core topology (or an incomplete answer): fall back to individual logical CPUs.
-        masks = (0..64u32).map(|b| 1u64 << b).filter(|one| available & one != 0).collect();
+        cores = (0..64u32).map(|b| 1u64 << b).filter(|one| available & one != 0).collect();
+    }
+    let mut group_masks: Vec<u64> = groups.into_iter().map(|g| g & available).filter(|g| *g != 0).collect();
+    group_masks.sort_by_key(|g| g.trailing_zeros());
+    group_masks.dedup();
+    let groups_union = group_masks.iter().fold(0u64, |a, g| a | g);
+    if groups_union != available || cores.iter().any(|c| group_masks.iter().all(|g| c & g == 0)) {
+        group_masks = vec![available];
+    }
+    let mut cores_by_group: Vec<Vec<u64>> = group_masks.iter().map(|g| cores.iter().copied().filter(|c| c & g != 0).collect()).collect();
+    for list in &mut cores_by_group {
+        list.sort_by_key(|m| m.trailing_zeros());
     }
     let mut out = 0u64;
     let mut left = count;
-    // First pass: the lowest logical CPU of each physical core.
-    for m in &masks {
-        if left == 0 {
+    let mut next_core = vec![0usize; cores_by_group.len()];
+    let mut chosen: Vec<Vec<u64>> = vec![Vec::new(); cores_by_group.len()];
+    // First pass: the lowest logical CPU of each physical core, round-robin over the CCDs.
+    while left > 0 {
+        let mut progressed = false;
+        for gi in 0..cores_by_group.len() {
+            if left == 0 {
+                break;
+            }
+            let Some(&core) = cores_by_group[gi].get(next_core[gi]) else { continue };
+            next_core[gi] += 1;
+            let one = core & core.wrapping_neg();
+            if out & one == 0 {
+                out |= one;
+                chosen[gi].push(core);
+                left -= 1;
+                progressed = true;
+            }
+        }
+        if !progressed {
             break;
         }
-        let one = m & m.wrapping_neg();
-        if out & one == 0 {
-            out |= one;
-            left -= 1;
-        }
     }
-    // Then the remaining SMT siblings, core by core.
-    if left > 0 {
-        for m in &masks {
-            let mut rest = *m & !out;
-            while rest != 0 && left > 0 {
-                let one = rest & rest.wrapping_neg();
-                out |= one;
-                left -= 1;
-                rest &= !one;
+    // Then the remaining SMT siblings of the chosen cores, spread the same way.
+    while left > 0 {
+        let mut progressed = false;
+        for list in &chosen {
+            for core in list {
+                if left == 0 {
+                    break;
+                }
+                let rest = *core & !out;
+                if rest != 0 {
+                    let one = rest & rest.wrapping_neg();
+                    out |= one;
+                    left -= 1;
+                    progressed = true;
+                }
             }
             if left == 0 {
                 break;
             }
+        }
+        if !progressed {
+            break;
         }
     }
     out
@@ -753,18 +786,36 @@ mod tests {
         assert_eq!(cpu_count_for_percent(12, 90), 10);
         assert_eq!(cpu_count_for_percent(12, 100), 12);
         assert_eq!(cpu_count_for_percent(6, 25), 1);
-        // SMT pairs: one logical CPU from every physical core first.
+        // SMT pairs on one CCD: one logical CPU from every physical core first.
         let cores = vec![0x3, 0xC, 0x30, 0xC0, 0x300, 0xC00];
-        let three = select_cpu_mask(0xFFF, 3, cores.clone());
+        let three = select_cpu_mask(0xFFF, 3, cores.clone(), vec![0xFFF]);
         assert_eq!(three.count_ones(), 3);
         assert!(cores.iter().all(|c| (c & three).count_ones() <= 1));
-        let six = select_cpu_mask(0xFFF, 6, cores.clone());
+        let six = select_cpu_mask(0xFFF, 6, cores.clone(), vec![0xFFF]);
         assert_eq!(six, 0x555);
         assert!(cores.iter().all(|c| (c & six).count_ones() == 1));
-        let nine = select_cpu_mask(0xFFF, 9, cores.clone());
+        let nine = select_cpu_mask(0xFFF, 9, cores.clone(), vec![0xFFF]);
         assert_eq!(nine.count_ones(), 9);
         assert!(cores.iter().all(|c| (c & nine).count_ones() >= 1));
-        assert_eq!(select_cpu_mask(0xFFF, 12, cores), 0xFFF);
+        assert_eq!(select_cpu_mask(0xFFF, 12, cores, vec![0xFFF]), 0xFFF);
+        // Three CCDs of four SMT cores each: cores are spread across all three CCDs.
+        let mut cores3 = Vec::new();
+        for ccd in 0..3u32 {
+            for core in 0..4u32 {
+                let bit = ccd * 8 + core * 2;
+                cores3.push(0x3u64 << bit);
+            }
+        }
+        let groups3 = vec![0xFF, 0xFF00, 0xFF0000];
+        let picked3 = select_cpu_mask(0xFF_FFFF, 3, cores3.clone(), groups3.clone());
+        assert_eq!(picked3.count_ones(), 3);
+        assert!(groups3.iter().all(|g| (g & picked3).count_ones() == 1));
+        let picked6 = select_cpu_mask(0xFF_FFFF, 6, cores3.clone(), groups3.clone());
+        assert_eq!(picked6.count_ones(), 6);
+        assert!(groups3.iter().all(|g| (g & picked6).count_ones() == 2));
+        assert!(cores3.iter().all(|c| (c & picked6).count_ones() <= 1));
+        let picked12 = select_cpu_mask(0xFF_FFFF, 12, cores3, groups3);
+        assert_eq!(picked12.count_ones(), 12);
         assert_eq!(available_cpus(), available_cpus().max(1));
         assert_eq!(available_cpu_mask().count_ones() as usize, available_cpus());
         let groups = cpu_groups();
