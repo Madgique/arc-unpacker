@@ -2403,24 +2403,9 @@ impl App {
         // CPUs: quick presets (25/50/75/90/100%) plus individual logical CPUs toggled by click.
         let avail_mask = self.available_cpu_mask;
         let avail_count = avail_mask.count_ones().max(1) as usize;
-        let first_n = |n: usize| -> u64 {
-            let mut out = 0u64;
-            let mut left = n.clamp(1, avail_count);
-            for bit in 0..64u32 {
-                let one = 1u64 << bit;
-                if avail_mask & one != 0 {
-                    out |= one;
-                    left -= 1;
-                    if left == 0 {
-                        break;
-                    }
-                }
-            }
-            out
-        };
         let preset = |pct: usize| -> u64 {
             let n = arc_unpack::perf::cpu_count_for_percent(avail_count, pct);
-            first_n(n)
+            arc_unpack::perf::cpu_mask_for_count(avail_mask, n)
         };
         ui.horizontal(|ui| {
             let w = 150.0;

@@ -160,16 +160,76 @@ pub fn cpu_groups() -> Vec<CpuGroup> {
     imp::cpu_groups()
 }
 
+/// One mask per physical processor core (its logical CPUs, SMT siblings together).
+pub fn cpu_core_masks() -> Vec<u64> {
+    imp::cpu_core_masks()
+}
+
 /// Number of logical CPUs a rounded-down percentage selects (at least one).
 pub fn cpu_count_for_percent(available: usize, pct: usize) -> usize {
     let available = available.max(1);
     ((available * pct) / 100).clamp(1, available)
 }
 
-/// Limits this process and every child it spawns to `count` logical CPUs (the first available
-/// ones). `None` or `Some(0)` restores all CPUs. Returns whether Windows accepted the limit.
+/// Picks `count` logical CPUs from `available`: one thread on every physical core first, and
+/// only extra SMT siblings once all physical cores are used.
+pub fn cpu_mask_for_count(available: u64, count: usize) -> u64 {
+    select_cpu_mask(available, count, imp::cpu_core_masks())
+}
+
+fn select_cpu_mask(available: u64, count: usize, cores: Vec<u64>) -> u64 {
+    if available == 0 {
+        return 0;
+    }
+    let total = available.count_ones() as usize;
+    let count = count.clamp(1, total);
+    let mut masks: Vec<u64> = cores.into_iter().map(|m| m & available).filter(|m| *m != 0).collect();
+    masks.sort_by_key(|m| m.trailing_zeros());
+    masks.dedup();
+    let union = masks.iter().fold(0u64, |a, m| a | m);
+    if union != available {
+        // No core topology (or an incomplete answer): fall back to individual logical CPUs.
+        masks = (0..64u32).map(|b| 1u64 << b).filter(|one| available & one != 0).collect();
+    }
+    let mut out = 0u64;
+    let mut left = count;
+    // First pass: the lowest logical CPU of each physical core.
+    for m in &masks {
+        if left == 0 {
+            break;
+        }
+        let one = m & m.wrapping_neg();
+        if out & one == 0 {
+            out |= one;
+            left -= 1;
+        }
+    }
+    // Then the remaining SMT siblings, core by core.
+    if left > 0 {
+        for m in &masks {
+            let mut rest = *m & !out;
+            while rest != 0 && left > 0 {
+                let one = rest & rest.wrapping_neg();
+                out |= one;
+                left -= 1;
+                rest &= !one;
+            }
+            if left == 0 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Limits this process and every child it spawns to `count` logical CPUs (one per physical core
+/// first). `None` or `Some(0)` restores all CPUs. Returns whether Windows accepted the limit.
 pub fn set_cpu_limit(count: Option<usize>) -> bool {
-    imp::set_process_cpu_limit(count)
+    let mask = match count {
+        None | Some(0) => None,
+        Some(n) => Some(cpu_mask_for_count(available_cpu_mask(), n)),
+    };
+    imp::set_process_affinity(mask)
 }
 
 #[cfg(windows)]
@@ -358,6 +418,21 @@ mod imp {
             .collect()
     }
 
+    pub fn cpu_core_masks() -> Vec<u64> {
+        use windows_sys::Win32::System::SystemInformation::RelationProcessorCore;
+        let available = system_affinity_mask();
+        let cores = query_relation_masks(RelationProcessorCore, |info| {
+            let proc = unsafe { info.Anonymous.Processor };
+            let group = proc.GroupMask[0];
+            if group.Group == 0 { Some(group.Mask as u64) } else { None }
+        });
+        let mut masks = valid_groups(cores, available);
+        if masks.is_empty() {
+            masks = (0..64u32).map(|b| 1u64 << b).filter(|one| available & one != 0).collect();
+        }
+        masks
+    }
+
     pub fn available_cpus() -> usize {
         system_affinity_mask().count_ones().max(1) as usize
     }
@@ -386,30 +461,6 @@ mod imp {
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::System::Threading::SetProcessAffinityMask;
         unsafe { SetProcessAffinityMask(child.as_raw_handle() as HANDLE, mask as usize) != 0 }
-    }
-
-    pub fn set_process_cpu_limit(count: Option<usize>) -> bool {
-        use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessAffinityMask};
-        let system = system_affinity_mask();
-        let mask = match count {
-            None | Some(0) => system,
-            Some(n) => {
-                let mut mask = 0u64;
-                let mut left = n;
-                for bit in 0..64u32 {
-                    let one = 1u64 << bit;
-                    if system & one != 0 {
-                        mask |= one;
-                        left -= 1;
-                        if left == 0 {
-                            break;
-                        }
-                    }
-                }
-                if mask == 0 { system } else { mask }
-            }
-        };
-        unsafe { SetProcessAffinityMask(GetCurrentProcess(), mask as usize) != 0 }
     }
 
     /// For a stage arc-unpack runs on a thread of its own in place of a codec process: the base
@@ -653,11 +704,12 @@ mod imp {
     pub fn cpu_groups() -> Vec<super::CpuGroup> {
         vec![super::CpuGroup { name: "CCD 0".into(), mask: available_cpu_mask() }]
     }
+    pub fn cpu_core_masks() -> Vec<u64> {
+        let available = available_cpu_mask();
+        (0..64u32).map(|b| 1u64 << b).filter(|one| available & one != 0).collect()
+    }
     pub fn available_cpus() -> usize {
         std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)
-    }
-    pub fn set_process_cpu_limit(_: Option<usize>) -> bool {
-        false
     }
     pub fn tune_self() {}
     pub fn raise_stage_thread() {}
@@ -701,6 +753,18 @@ mod tests {
         assert_eq!(cpu_count_for_percent(12, 90), 10);
         assert_eq!(cpu_count_for_percent(12, 100), 12);
         assert_eq!(cpu_count_for_percent(6, 25), 1);
+        // SMT pairs: one logical CPU from every physical core first.
+        let cores = vec![0x3, 0xC, 0x30, 0xC0, 0x300, 0xC00];
+        let three = select_cpu_mask(0xFFF, 3, cores.clone());
+        assert_eq!(three.count_ones(), 3);
+        assert!(cores.iter().all(|c| (c & three).count_ones() <= 1));
+        let six = select_cpu_mask(0xFFF, 6, cores.clone());
+        assert_eq!(six, 0x555);
+        assert!(cores.iter().all(|c| (c & six).count_ones() == 1));
+        let nine = select_cpu_mask(0xFFF, 9, cores.clone());
+        assert_eq!(nine.count_ones(), 9);
+        assert!(cores.iter().all(|c| (c & nine).count_ones() >= 1));
+        assert_eq!(select_cpu_mask(0xFFF, 12, cores), 0xFFF);
         assert_eq!(available_cpus(), available_cpus().max(1));
         assert_eq!(available_cpu_mask().count_ones() as usize, available_cpus());
         let groups = cpu_groups();
