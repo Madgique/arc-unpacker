@@ -497,7 +497,7 @@ fn install_game(opts: &InstallOptions, sink: &Sink) -> Result<InstallReport> {
         sink(Event::Phase { name: "Checking files".into() });
         let in_archives = files_in_archives(&game);
         let entries: Vec<(&String, &ExpectedMd5)> = list.iter().collect();
-        let check = check_md5_list_paused(&entries, &opts.target_dir, in_archives.as_ref(), None, &opts.cancel, &opts.pause);
+        let check = check_md5_list_paused(&entries, &opts.target_dir, in_archives.as_ref(), None, &opts.cancel, &opts.pause, sink);
         if check.after > 0 {
             events::info(sink, format!("{} files written by unarc.dll or an earlier run were hashed afterwards", check.after));
         }
@@ -915,7 +915,7 @@ fn run_scripted(
             None => md5_keys_on_disk(inno, &target),
         };
         let entries: Vec<(&String, &ExpectedMd5)> = list.iter().filter(|(k, _)| wanted.as_ref().is_none_or(|w| w.contains(*k))).collect();
-        let check = check_md5_list_paused(&entries, &target, None, Some(&unpatched), &opts.cancel, &opts.pause);
+        let check = check_md5_list_paused(&entries, &target, None, Some(&unpatched), &opts.cancel, &opts.pause, sink);
         files_md5 = check.ok;
         summary.problems.extend(check.problems);
         summary.notes.extend(check.notes);

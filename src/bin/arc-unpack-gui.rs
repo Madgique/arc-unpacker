@@ -541,6 +541,23 @@ struct JobView {
     finished: Option<(f64, Option<String>)>,
 }
 
+/// A file being hashed by the installed-file check.
+struct CheckFileView {
+    path: String,
+    size: u64,
+    done: u64,
+}
+
+/// Progress of the installed-file MD5 check ("Checking files").
+#[derive(Default)]
+struct CheckView {
+    files_total: usize,
+    bytes_total: u64,
+    files_done: usize,
+    bytes_done: u64,
+    active: BTreeMap<usize, CheckFileView>,
+}
+
 /// A step of the install's script, as the left column lists it.
 struct StepView {
     index: usize,
@@ -563,6 +580,8 @@ struct Progress {
     step: Option<(usize, usize, String)>,
     /// The script's steps so far, in order.
     steps: Vec<StepView>,
+    /// The installed-file check, while that phase runs.
+    check: Option<CheckView>,
     log: Vec<(Level, String)>,
     /// (time, bytes done) over the last few seconds, for a steady speed readout.
     samples: std::collections::VecDeque<(Instant, u64)>,
@@ -993,6 +1012,30 @@ impl App {
                     p.last_speed = None;
                     p.step = None;
                     p.steps.clear();
+                    p.check = None;
+                }
+                Event::CheckStarted { files, bytes } => {
+                    p.check = Some(CheckView { files_total: files, bytes_total: bytes, ..Default::default() });
+                }
+                Event::CheckFile { id, path, size } => {
+                    let c = p.check.get_or_insert_with(Default::default);
+                    c.active.insert(id, CheckFileView { path, size, done: 0 });
+                }
+                Event::CheckFileProgress { id, done } => {
+                    if let Some(c) = &mut p.check
+                        && let Some(f) = c.active.get_mut(&id)
+                    {
+                        let delta = done.saturating_sub(f.done);
+                        f.done = done.max(f.done);
+                        c.bytes_done = c.bytes_done.saturating_add(delta);
+                    }
+                }
+                Event::CheckFileDone { id } => {
+                    if let Some(c) = &mut p.check
+                        && c.active.remove(&id).is_some()
+                    {
+                        c.files_done += 1;
+                    }
                 }
                 Event::Total { compressed, output } => {
                     p.total = compressed;
@@ -1711,6 +1754,51 @@ impl App {
         let pause = self.running.as_ref().map(|r| r.pause.clone()).unwrap_or_default();
         let p = &self.progress;
         let width = ui.available_width();
+        if p.phase == "Checking files"
+            && let Some(c) = &p.check
+        {
+            let summary = one_line(
+                ui,
+                cd(
+                    format!(
+                        "{} OF {} FILES CHECKED · {} OF {}",
+                        c.files_done,
+                        c.files_total,
+                        human(c.bytes_done),
+                        human(c.bytes_total)
+                    )
+                    .to_uppercase(),
+                    18.0,
+                )
+                .color(INK_DIM),
+                width,
+            );
+            Self::row(ui, 34.0, egui::Sense::hover(), |pt, r, _| {
+                pt.galley(pos2(r.left(), r.center().y - summary.size().y / 2.0), summary.clone(), INK_DIM);
+            });
+            for f in c.active.values() {
+                let pct = if f.size > 0 { (f.done as f64 / f.size as f64 * 100.0).floor() as u32 } else { 0 };
+                let right_text = format!("{pct}% · {} / {}", human(f.done), human(f.size));
+                let right = one_line(ui, cd(right_text.to_uppercase(), 18.0).color(INK_DIM), 190.0);
+                let name = one_line(ui, cd(f.path.to_uppercase(), 21.0).color(INK), width - right.size().x - 16.0);
+                let frac = f.done as f32 / f.size.max(1) as f32;
+                let resp = Self::row(ui, 46.0, egui::Sense::hover(), |pt, r, _| {
+                    pt.galley(pos2(r.left(), r.top() + 6.0 - CAP_DROP * 21.0), name.clone(), INK);
+                    pt.galley(pos2(r.right() - right.size().x, r.top() + 8.0 - CAP_DROP * 18.0), right.clone(), INK_DIM);
+                    let track = egui::Rect::from_min_max(pos2(r.left(), r.bottom() - 11.0), pos2(r.right(), r.bottom() - 7.0));
+                    pt.rect_filled(track, 0, HAIR);
+                    pt.rect_filled(track.with_max_x(track.left() + track.width() * frac.clamp(0.0, 1.0)), 0, ACCENT);
+                });
+                resp.on_hover_text(&f.path);
+            }
+            if c.active.is_empty() {
+                let g = one_line(ui, cd("HASHING…", 19.0).color(INK_DIM), width);
+                Self::row(ui, 35.0, egui::Sense::hover(), |pt, r, _| {
+                    pt.galley(pos2(r.left(), r.center().y - g.size().y / 2.0), g.clone(), INK_DIM);
+                });
+            }
+            return;
+        }
         // A run of finished steps with the same label (Far Cry 4's hundreds of precomp.exe runs,
         // Watch Dogs' six fart.exe ones) is one row: its first number, "· N STEPS", their time.
         let mut i = 0;
@@ -2007,6 +2095,13 @@ impl App {
                 // What runs now: a long tool step (no bytes flowing) reads as work, not as a hang.
                 if let Some((_, _, label)) = &self.progress.step {
                     Self::kv_row(ui, "NOW", cd(label.to_uppercase(), 21.0).color(INK).into(), 35.0);
+                } else if self.progress.phase == "Checking files"
+                    && let Some(c) = &self.progress.check
+                    && let Some(f) = c.active.values().next()
+                {
+                    let extra = c.active.len().saturating_sub(1);
+                    let now = if extra > 0 { format!("{} (+{extra} MORE)", f.path) } else { f.path.clone() };
+                    Self::kv_row(ui, "NOW", cd(now.to_uppercase(), 21.0).color(INK).into(), 35.0);
                 }
                 // Skip the archive check while it runs.
                 if let Some(r) = &self.running
@@ -2519,24 +2614,40 @@ impl App {
         let pause = self.running.as_ref().map(|r| r.pause.clone()).unwrap_or_default();
         let paused = pause.is_paused();
         let p = &self.progress;
-        let out_done: u64 = p.jobs.values().map(|j| j.out_done.min(j.out_total.max(j.out_done))).sum();
-        let by_output = p.total_out > 0 || p.jobs.values().any(|j| j.out_done > 0);
-        let (done, total) = if by_output {
-            let total: u64 = if p.total_out > 0 { p.total_out } else { p.jobs.values().map(|j| j.out_total).sum() };
-            (out_done, total)
+        let checking = p.phase == "Checking files" && p.check.is_some();
+        let (done, total, show_bar) = if checking
+            && let Some(c) = &p.check
+        {
+            let (d, t) = if c.bytes_total > 0 { (c.bytes_done, c.bytes_total) } else { (c.files_done as u64, c.files_total as u64) };
+            (d, t, true)
         } else {
-            let (d, t) = p.jobs.values().fold((0u64, 0u64), |(d, t), j| (d + j.done.min(j.total), t + j.total));
-            (d, if p.total_fixed { p.total } else { t.max(p.total) })
+            let out_done: u64 = p.jobs.values().map(|j| j.out_done.min(j.out_total.max(j.out_done))).sum();
+            let by_output = p.total_out > 0 || p.jobs.values().any(|j| j.out_done > 0);
+            let (d, t) = if by_output {
+                let total: u64 = if p.total_out > 0 { p.total_out } else { p.jobs.values().map(|j| j.out_total).sum() };
+                (out_done, total)
+            } else {
+                let (d, t) = p.jobs.values().fold((0u64, 0u64), |(d, t), j| (d + j.done.min(j.total), t + j.total));
+                (d, if p.total_fixed { p.total } else { t.max(p.total) })
+            };
+            (d, t, !p.jobs.is_empty() || p.total_fixed)
         };
         let speed = self.progress.speed(done, &pause).filter(|b| *b > 0.0);
         let p = &self.progress;
-        let frac = (done as f64 / total.max(1) as f64).min(0.995);
+        let frac = if total > 0 { (done as f64 / total as f64).min(0.995) } else { 0.0 };
         let elapsed = p.phase_started.map(|t| pause.active_elapsed_since(t).as_secs_f64()).unwrap_or(0.0);
         let cancelled = self.running.as_ref().is_some_and(|r| r.cancel.load(Ordering::Relaxed));
         let (title, sub) = match p.phase.as_str() {
             _ if cancelled => ("Stopping…".to_string(), "STOPPING…".to_string()),
             "Verifying archives" => ("Checking files".to_string(), "CHECKING THE DOWNLOADED FILES".to_string()),
-            "Checking files" => ("Checking files".to_string(), "CHECKING THE INSTALLED FILES".to_string()),
+            "Checking files" => {
+                let sub = p
+                    .check
+                    .as_ref()
+                    .map(|c| format!("CHECKING INSTALLED FILES · {} OF {} FILES", c.files_done, c.files_total))
+                    .unwrap_or_else(|| "CHECKING THE INSTALLED FILES".to_string());
+                ("Checking files".to_string(), sub)
+            }
             "Installing" | "Installing game files" => (
                 "Installing".to_string(),
                 p.step.as_ref().map(|(i, n, _)| format!("STEP {i} OF {n}")).unwrap_or_else(|| "INSTALLING".into()),
@@ -2545,7 +2656,7 @@ impl App {
         };
         // Projected from the bytes unpacked so far: once they're (nearly) all out, what's left is
         // the repack's own tools, which give no measure, so it says nothing rather than "0:02".
-        let left = (frac > 0.02 && frac < 0.98 && elapsed > 5.0 && !p.jobs.is_empty()).then(|| elapsed * (1.0 - frac) / frac);
-        ProgressView { title, sub, frac, show_bar: !p.jobs.is_empty() || p.total_fixed, speed, left, elapsed, cancelled, paused }
+        let left = (frac > 0.02 && frac < 0.98 && elapsed > 5.0 && (checking || !p.jobs.is_empty())).then(|| elapsed * (1.0 - frac) / frac);
+        ProgressView { title, sub, frac, show_bar, speed, left, elapsed, cancelled, paused }
     }
 }

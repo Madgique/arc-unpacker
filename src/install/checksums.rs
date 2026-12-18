@@ -448,7 +448,7 @@ pub(super) fn check_md5_list(
     unpatched: Option<&crate::rtpatch::Unpatched>,
     cancel: &AtomicBool,
 ) -> Md5Check {
-    check_md5_list_paused(entries, target, in_archives, unpatched, cancel, &crate::pause::Pause::default())
+    check_md5_list_paused(entries, target, in_archives, unpatched, cancel, &crate::pause::Pause::default(), &crate::events::null_sink())
 }
 
 pub(super) fn check_md5_list_paused(
@@ -458,6 +458,7 @@ pub(super) fn check_md5_list_paused(
     unpatched: Option<&crate::rtpatch::Unpatched>,
     cancel: &AtomicBool,
     pause: &crate::pause::Pause,
+    sink: &Sink,
 ) -> Md5Check {
     let mut check = Md5Check { ok: 0, after: 0, problems: Vec::new(), notes: Vec::new() };
     let path_of = |x: &ExpectedMd5| target.join(x.path.replace('/', "\\"));
@@ -477,9 +478,15 @@ pub(super) fn check_md5_list_paused(
     // Largest first: one thread hashes a file, so the biggest one decides when the check ends,
     // and it shouldn't start after a thread's share of the others.
     todo.sort_by_cached_key(|&(_, x)| std::cmp::Reverse(std::fs::metadata(path_of(x)).map(|m| m.len()).unwrap_or(0)));
+    let sizes: Vec<u64> = todo.iter().map(|&(_, x)| std::fs::metadata(path_of(x)).map(|m| m.len()).unwrap_or(0)).collect();
+    let bytes_total: u64 = sizes.iter().sum();
+    sink(Event::CheckStarted { files: todo.len(), bytes: bytes_total });
     let next = std::sync::atomic::AtomicUsize::new(0);
+    let next_check_id = std::sync::atomic::AtomicUsize::new(0);
     let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(8);
     let todo_ref = &todo;
+    let sizes_ref = &sizes;
+    let sink = Sink::clone(sink);
     let mut results: Vec<(usize, Result<[u8; 16], String>)> = std::thread::scope(|s| {
         let workers: Vec<_> = (0..threads)
             .map(|_| {
@@ -493,7 +500,17 @@ pub(super) fn check_md5_list_paused(
                         if i >= todo_ref.len() || cancel.load(Ordering::Relaxed) {
                             break;
                         }
-                        let r = extract::md5_of_file_controlled(&path_of(todo_ref[i].1), Some(pause), Some(cancel));
+                        let path = path_of(todo_ref[i].1);
+                        let id = next_check_id.fetch_add(1, Ordering::Relaxed);
+                        sink(Event::CheckFile {
+                            id,
+                            path: todo_ref[i].1.path.clone(),
+                            size: sizes_ref.get(i).copied().unwrap_or(0),
+                        });
+                        let r = extract::md5_of_file_reporting(&path, Some(pause), Some(cancel), |done| {
+                            sink(Event::CheckFileProgress { id, done });
+                        });
+                        sink(Event::CheckFileDone { id });
                         out.push((i, r.map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { String::new() } else { e.to_string() })));
                     }
                     out

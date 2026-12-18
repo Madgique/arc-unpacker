@@ -1309,10 +1309,21 @@ fn md5_checkpoint(pause: Option<&crate::pause::Pause>, cancel: Option<&AtomicBoo
 
 /// `md5_of_file`, waiting while `pause` is paused and failing if `cancel` is set while paused.
 pub fn md5_of_file_controlled(path: &Path, pause: Option<&crate::pause::Pause>, cancel: Option<&AtomicBool>) -> std::io::Result<[u8; 16]> {
+    md5_of_file_reporting(path, pause, cancel, |_| {})
+}
+
+/// `md5_of_file_controlled`, calling `progress` with the bytes hashed so far after each chunk.
+pub fn md5_of_file_reporting(
+    path: &Path,
+    pause: Option<&crate::pause::Pause>,
+    cancel: Option<&AtomicBool>,
+    mut progress: impl FnMut(u64),
+) -> std::io::Result<[u8; 16]> {
     let mut f = File::open(path)?;
     if f.metadata()?.len() < READ_AHEAD_MIN {
         let mut ctx = md5::Context::new();
         let mut buf = vec![0u8; 1 << 20];
+        let mut done = 0u64;
         loop {
             md5_checkpoint(pause, cancel)?;
             let n = f.read(&mut buf)?;
@@ -1320,6 +1331,8 @@ pub fn md5_of_file_controlled(path: &Path, pause: Option<&crate::pause::Pause>, 
                 return Ok(ctx.finalize().0);
             }
             ctx.consume(&buf[..n]);
+            done += n as u64;
+            progress(done);
         }
     }
     std::thread::scope(|s| {
@@ -1344,6 +1357,7 @@ pub fn md5_of_file_controlled(path: &Path, pause: Option<&crate::pause::Pause>, 
             }
         });
         let mut ctx = md5::Context::new();
+        let mut done = 0u64;
         for r in &full_rx {
             md5_checkpoint(pause, cancel)?;
             let (buf, n) = r?;
@@ -1351,6 +1365,8 @@ pub fn md5_of_file_controlled(path: &Path, pause: Option<&crate::pause::Pause>, 
                 break;
             }
             ctx.consume(&buf[..n]);
+            done += n as u64;
+            progress(done);
             let _ = free_tx.send(buf);
         }
         Ok(ctx.finalize().0)

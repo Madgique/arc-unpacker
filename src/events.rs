@@ -36,6 +36,14 @@ pub enum Event {
     /// read their whole input before producing anything.
     JobOutput { id: usize, done: u64 },
     JobFinished { id: usize, label: String, files: u64, output: u64, secs: f64, codecs: Vec<CodecCpu>, error: Option<String> },
+    /// The installed-file check started: how many files it will hash and their total size.
+    CheckStarted { files: usize, bytes: u64 },
+    /// The installed-file check started hashing `path` (size in bytes) as check job `id`.
+    CheckFile { id: usize, path: String, size: u64 },
+    /// Bytes hashed so far for check job `id`.
+    CheckFileProgress { id: usize, done: u64 },
+    /// The installed-file check finished hashing check job `id`.
+    CheckFileDone { id: usize },
     /// A new step of a multi-step operation (install), e.g. "Verifying archives".
     Phase { name: String },
     /// The compressed input of the whole install, known up front (script-driven installs).

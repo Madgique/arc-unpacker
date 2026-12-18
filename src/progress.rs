@@ -115,6 +115,7 @@ impl Terminal {
                 }
             }
             Event::Step { .. } => {}
+            Event::CheckStarted { .. } | Event::CheckFile { .. } | Event::CheckFileProgress { .. } | Event::CheckFileDone { .. } => {}
             Event::Phase { name } => {
                 st.fixed_total = false;
                 if let Some(o) = st.overall.take() {
